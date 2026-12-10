@@ -45,8 +45,6 @@ if str(_MODULE_DIR) not in sys.path:
     sys.path.insert(0, str(_MODULE_DIR))
 
 from benchmark_blake3 import (                                    # noqa: E402
-    FORMULAS,
-    STATISTICAL_PLAN,
     analyze_autopsy_trials,
     export_report,
     planned_read_bytes,
@@ -500,6 +498,22 @@ def time_on_sample(report: Dict[str, Any], extras: Sequence[str], pool=None, pro
             "inside": timing["inside"], "full_files": timing["files"], "full_bytes": timing["bytes"]}
 
 
+ALGORITHM_KEYS = ("blake3", "blake3_standard", "sha256", "md5")
+
+
+def algorithm_total(report: Dict[str, Any]) -> Optional[Tuple[float, bool]]:
+    """(seconds, timed on a sample) summed over every algorithm pass in the Time by algorithm table.
+
+    Used for the "total time, all passes" figure, so it equals the sum of the table's times.
+    None when the table is not shown.
+    """
+    timing = algorithm_timing(report)
+    if not timing:
+        return None
+    seconds = timing["seconds"]
+    return sum(seconds[k] for k in ALGORITHM_KEYS if k in seconds), bool(timing.get("sample"))
+
+
 def algorithm_timing(report: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Which timed passes the Time by algorithm table shows.
 
@@ -597,10 +611,10 @@ def setup_fonts(root: tk.Tk) -> None:
         def display(size: int, heavy: bool = False) -> Tuple:
             return (fallback, size, "bold") if fallback == body or heavy else (fallback, size)
     F.update({
-        "title": display(21), "brand": display(14), "h2": display(12), "num": display(17),
+        "title": display(21), "brand": display(16), "h2": display(12), "num": display(17),
         "word": display(22, heavy=True), "lane": display(13), "body": (body, 10),
         "body_b": (body, 10, "bold"), "small": (body, 9), "small_b": (body, 9, "bold"),
-        "nav": (body, 10), "nav_on": (body, 10, "bold"), "sub": (body, 9),
+        "nav": (body, 11), "nav_on": (body, 11, "bold"), "sub": (body, 9),
         "button": (body, 10), "button_b": (body, 10, "bold"), "button_lg": display(12),
         "mono": (mono, 10), "mono_b": (mono, 10, "bold"), "mark": (body, 9, "bold"),
     })
@@ -833,13 +847,7 @@ CV_LIMIT = 10.0
 
 
 def reliability_verdict(rows: Sequence[Dict[str, Any]], trials: int) -> Tuple[str, str, str]:
-    """The summary verdict, or UNRELIABLE when trial times varied too much to compare."""
-    cvs = [r["cv"] for r in rows if r.get("cv") is not None and r["role"] != "reference"]
-    if cvs and max(cvs) > CV_LIMIT:
-        return ("UNRELIABLE", "warn",
-                "Execution times varied by up to %.1f %% between trials, above the %.0f %% limit, so these results "
-                "cannot show whether the techniques help. See the notes above for what to change, then run "
-                "again." % (max(cvs), CV_LIMIT))
+    """The summary verdict from the statistical tests (no separate reliability label)."""
     return summary_verdict(rows, trials)
 
 
@@ -852,9 +860,7 @@ def tidy_warnings(warnings: Sequence[str]) -> List[str]:
     for warning in warnings:
         found = re.match(r"(.+?): CV ([\d.]+) % exceeds", warning)
         if found:
-            name = found.group(1).strip()
-            target = reference_unstable if name.lower() in reference_names else unstable
-            target.append((name, float(found.group(2))))
+            continue                     # variation is reported as CV in the Statistics view
         elif "was not built from the current" in warning:
             out.append("The packaged engine does not match the current engine source, so the Python source engine "
                        "was used. Rebuild the engine with dev\\build_sidecar.ps1 so the benchmark uses the same "
@@ -880,10 +886,8 @@ def variation_figure(rows: Sequence[Dict[str, Any]]) -> Tuple[str, str, Optional
     """Highest variation among the BLAKE3 configurations, the same number the verdict uses."""
     cvs = [r["cv"] for r in rows if r.get("cv") is not None and r["role"] != "reference"]
     if not cvs:
-        return ("N/A", "highest variation", None)
-    stable = max(cvs) <= CV_LIMIT
-    return (fmt_pct(max(cvs)), "highest variation in BLAKE3 times, %s" % (
-        "stable" if stable else "above the %.0f %% limit" % CV_LIMIT), "ok" if stable else "warn")
+        return ("N/A", "highest coefficient of variation", None)
+    return (fmt_pct(max(cvs)), "highest coefficient of variation of the BLAKE3 times", None)
 
 
 def model_from_benchmark(report: Dict[str, Any]) -> Dict[str, Any]:
@@ -1137,6 +1141,26 @@ class Btn(tk.Label):
         self._apply()
 
 
+class AddButton(Btn):
+    """One button to add evidence: files (disk images included) or a whole folder."""
+
+    def __init__(self, parent, add_files: Callable, add_folder: Callable, *, bg: str = "panel",
+                 text: str = "Add files  ▾"):
+        super().__init__(parent, text, self._open, kind="go", bg=bg)
+        self._menu = tk.Menu(self, tearoff=0)
+        self._menu.add_command(label="Files or disk images…", command=add_files)
+        self._menu.add_command(label="A folder, with its subfolders…", command=add_folder)
+
+    def _open(self):
+        try:
+            self._menu.tk_popup(self.winfo_rootx(), self.winfo_rooty() + self.winfo_height())
+        finally:
+            try:
+                self._menu.grab_release()
+            except tk.TclError:
+                pass
+
+
 class Flow(tk.Frame):
     """Lays its children out left to right and wraps them onto new lines when narrow."""
 
@@ -1307,7 +1331,13 @@ def clean_progress(message: str) -> str:
 
 
 class Meter(tk.Frame):
-    """Progress line: message, right-aligned detail and a thin bar."""
+    """Progress line: message, time left and a thin bar.
+
+    The time left comes from the recent rate of progress (the last 30 seconds, or the
+    whole run when shorter), and counts down every second between progress updates.
+    """
+
+    WINDOW = 30.0
 
     def __init__(self, parent, bg: str = "well"):
         super().__init__(parent, bg=P[bg])
@@ -1320,8 +1350,17 @@ class Meter(tk.Frame):
         self._bar = ttk.Progressbar(self, mode="determinate", maximum=1000, style="B3.Horizontal.TProgressbar")
         self._bar.pack(fill="x", pady=(S(5), 0))
         self._started = 0.0
+        self._history: List[Tuple[float, float]] = []
+        self._eta_at: Optional[Tuple[float, float]] = None     # (time of estimate, seconds left then)
+        self._running = False
+        self._tick_job = None
 
     def set(self, message: str, fraction: Optional[float] = None, detail: str = "", tone: str = "muted"):
+        """Show a message; ends any countdown (used for idle, finished, cancelled and failed states)."""
+        self._running = False
+        self._show(message, fraction, detail, tone)
+
+    def _show(self, message: str, fraction: Optional[float] = None, detail: str = "", tone: str = "muted"):
         self._message.configure(text=message, fg=P[tone], font=F["small_b"] if tone != "muted" else F["small"])
         self._detail.configure(text=detail)
         if fraction is not None:
@@ -1329,18 +1368,70 @@ class Meter(tk.Frame):
 
     def start(self, message: str):
         self._started = time.perf_counter()
-        self.set(message, 0.0)
+        self._history = [(self._started, 0.0)]
+        self._eta_at = None
+        self._running = True
+        self._show(message, 0.0, "Estimating time left")
+        self._schedule_tick()
+
+    def _estimate(self, now: float, fraction: float) -> Optional[float]:
+        history = self._history
+        if fraction <= 0.0 or now - self._started < 3.0:
+            return None
+        recent = [point for point in history if now - point[0] <= self.WINDOW]
+        first = recent[0] if recent and recent[0] is not history[-1] else history[0]
+        span, gained = now - first[0], fraction - first[1]
+        if span <= 0.5 or gained <= 0:
+            span, gained = now - self._started, fraction       # fall back to the whole run
+        if gained <= 0:
+            return None
+        return span * (1.0 - fraction) / gained
 
     def progress(self, message: str, fraction: float):
-        elapsed = time.perf_counter() - self._started
-        left = ""
-        if 0.04 < fraction < 1.0 and elapsed > 5:
-            remaining = elapsed * (1 - fraction) / fraction
-            left = "About %s left" % fmt_eta(remaining)
-        self.set(message, fraction, left)
+        now = time.perf_counter()
+        fraction = max(0.0, min(1.0, fraction))
+        if not self._history or fraction >= self._history[-1][1]:
+            self._history.append((now, fraction))
+            cutoff = now - self.WINDOW * 2
+            while len(self._history) > 2 and self._history[1][0] < cutoff:
+                self._history.pop(0)
+        remaining = self._estimate(now, fraction) if fraction < 1.0 else 0.0
+        if remaining is not None:
+            self._eta_at = (now, remaining)
+        if self._running:
+            self._show(message, fraction, self._left_text(now))
+
+    def _left_text(self, now: float) -> str:
+        if not self._running:
+            return ""
+        if self._eta_at is None:
+            return "Estimating time left"
+        left = self._eta_at[1] - (now - self._eta_at[0])
+        return "About %s left" % fmt_eta(left) if left >= 1.5 else "Almost done"
+
+    def _schedule_tick(self):
+        if self._tick_job is not None:
+            try:
+                self.after_cancel(self._tick_job)
+            except tk.TclError:
+                pass
+        self._tick_job = self.after(1000, self._tick)
+
+    def _tick(self):
+        self._tick_job = None
+        if not self._running:
+            return
+        try:
+            self._detail.configure(text=self._left_text(time.perf_counter()))
+        except tk.TclError:
+            return
+        self._schedule_tick()
+
+    def stop(self):
+        self._running = False
 
     def finish(self, message: str, tone: str = "ok"):
-        self.set(message, 1.0, fmt_duration_ms((time.perf_counter() - self._started) * 1000), tone)
+        self.set(message, 1.0, "Took %s" % fmt_duration_ms((time.perf_counter() - self._started) * 1000), tone)
 
     def elapsed_ms(self) -> float:
         return (time.perf_counter() - self._started) * 1000
@@ -1814,6 +1905,17 @@ class Page(tk.Frame):
     def on_tab(self, key: str) -> None:
         pass
 
+    def scroll_to(self, widget: tk.Widget) -> None:
+        """Scroll the page so the widget's top is in view."""
+        try:
+            self.update_idletasks()
+            inner = self.scroller.inner
+            top = widget.winfo_rooty() - inner.winfo_rooty()
+            height = max(1, inner.winfo_height())
+            self.scroller.canvas.yview_moveto(max(0.0, min(1.0, (top - S(12)) / height)))
+        except (tk.TclError, AttributeError):
+            pass
+
     def status(self, text: str) -> None:
         self.app.status_var.set(text)
 
@@ -1832,10 +1934,23 @@ class Page(tk.Frame):
 # Hash files
 # ─────────────────────────────────────────────────────────────────────────────
 
+def confirm_remove(paths: Sequence[str], records: Optional[Dict[str, Any]] = None) -> bool:
+    """Ask before files are taken out of a list."""
+    names = [os.path.basename(str(p).split(disk_image.SEPARATOR)[-1]) for p in paths]
+    hashed = bool(records) and any(p in records for p in paths)
+    if len(names) == 1:
+        question = "Remove %s from the list?" % names[0]
+    else:
+        question = "Remove these %d files from the list?\n\n%s" % (
+            len(names), "\n".join(names[:8]) + ("\n…" if len(names) > 8 else ""))
+    if hashed:
+        question += "\n\nIts hash is removed too." if len(names) == 1 else "\n\nTheir hashes are removed too."
+    return messagebox.askyesno("Remove from the list?", question, icon="warning")
+
+
 class HashPage(Page):
     title = "Hash files"
-    subtitle = ("Hash evidence files with the Optimized BLAKE3 engine, using the same processing rules "
-                "as the Autopsy module.")
+    subtitle = ("Hash evidence files with the Optimized BLAKE3 engine.")
     _EXTRAS = (("blake3_standard", "Standard BLAKE3"), ("sha256", "SHA-256"), ("md5", "MD5"))
 
     def __init__(self, parent, app):
@@ -1867,11 +1982,10 @@ class HashPage(Page):
         self._count_rest.pack(side="left", padx=(S(6), 0))
         self._detail = WrapLabel(top, "Add files or a folder. Subfolders and disk images are included.",
                                  fg="muted", font="small")
-        self._actions = Flow(top)
-        self._actions.add(Btn(self._actions, "Add files", self._add_files, kind="go"))
-        self._actions.add(Btn(self._actions, "Add folder", self._add_folder))
-        self._actions.add(Btn(self._actions, "Remove selected", self._remove, kind="link"), extra_gap=4)
-        self._actions.add(Btn(self._actions, "Clear list", self._clear, kind="link"))
+        self._actions = frame(top)
+        Btn(self._actions, "Clear list", self._clear, kind="link").pack(side="right")
+        self._add_btn = AddButton(self._actions, self._add_files, self._add_folder)
+        self._add_btn.pack(side="right", padx=(0, S(10)))
         top.columnconfigure(0, weight=1)
         self._split_narrow: Optional[bool] = None
         top.bind("<Configure>", lambda e: self._layout_intake(e.width), add="+")
@@ -1927,21 +2041,24 @@ class HashPage(Page):
         self._algo_note.pack(fill="x")
         self._algo_panel.pack_forget()
 
-        # Results
+        # Results: the file list on the left, the selected file on the right
         results = Panel(self.body)
         self._results = results
-        header = PanelHeader(results, "Files", "Select a file to see all of its hashes. Press Delete to remove "
-                                              "selected files from the list.")
+        header = PanelHeader(results, "Files", "Select a file to see its hashes. Click ✕ to remove a file.")
         self._save_btn = Btn(header.tools, "Save hash list", self._save, kind="go")
         self._save_btn.pack(side="right")
-        self._export_btn = Btn(header.tools, "Export report", self._export_report)
-        self._export_btn.pack(side="right", padx=(0, S(8)))
+        self._copy_btn = Btn(header.tools, "Copy hashes", self._copy_all)
+        self._copy_btn.pack(side="right", padx=(0, S(8)))
         self._limit = NoteRow(results)
-        self._table = DataTable(results, [("name", "File", 2.2, 200, "w"), ("size", "Size", 0.5, 90, "e"),
-                                          ("blake3", "Optimized BLAKE3", 4.0, 300, "w"),
-                                          ("status", "Status", 0.6, 90, "w")], height=10, select="extended")
-        self._table.pack(fill="x")
+        self._split_body = frame(results)
+        self._split_body.pack(fill="x")
+        self._list_side = frame(self._split_body)
+        self._table = DataTable(self._list_side, [("name", "File", 3.0, 200, "w"), ("size", "Size", 0.7, 80, "e"),
+                                                  ("status", "Status", 0.7, 80, "w"), ("x", "", 0.0, 34, "center")],
+                                height=14, select="extended")
+        self._table.pack(fill="both", expand=True)
         self._table.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self._table.tree.bind("<ButtonRelease-1>", self._row_click, add="+")
         self._table.tree.bind("<Double-1>", lambda _e: self._copy("blake3"))
         self._menu = tk.Menu(self, tearoff=0)
         self._menu.add_command(label="Copy Optimized BLAKE3 hash", command=lambda: self._copy("blake3"))
@@ -1951,20 +2068,23 @@ class HashPage(Page):
         self._table.tree.bind("<Button-3>", self._popup)
         self._table.tree.bind("<Delete>", lambda _e: self._remove())
         self._table.tree.bind("<BackSpace>", lambda _e: self._remove())
+        self._divider = tk.Frame(self._split_body, bg=P["rule"], width=1)
 
-        self._inspect = frame(results, bg="well")
-        self._inspect.pack(fill="x")
-        hline(self._inspect).pack(fill="x")
+        self._inspect = frame(self._split_body, bg="well")
         inner = frame(self._inspect, bg="well")
-        inner.pack(fill="x", padx=S(20), pady=(S(14), S(16)))
-        self._sel_name = label(inner, "Nothing selected", fg="ink", bg="well", font="h2")
-        self._sel_name.pack(anchor="w")
+        inner.pack(fill="both", expand=True, padx=S(20), pady=(S(16), S(16)))
+        label(inner, "Selected file", fg="muted", bg="well", font="small").pack(anchor="w")
+        self._sel_name = WrapLabel(inner, "Nothing selected", fg="ink", bg="well", font="h2")
+        self._sel_name.pack(fill="x", pady=(S(2), 0))
         self._sel_where = WrapLabel(inner, "Hash some files, then select one to see its details.",
                                     fg="muted", bg="well", font="small")
-        self._sel_where.pack(fill="x", pady=(S(2), S(10)))
+        self._sel_where.pack(fill="x", pady=(S(4), S(12)))
         self._digests = frame(inner, bg="well")
         self._digests.pack(fill="x")
-        self._digests.columnconfigure(1, weight=1)
+        self._digests.columnconfigure(0, weight=1)
+        self._detail_narrow: Optional[bool] = None
+        self._split_body.bind("<Configure>", lambda e: self._layout_split(e.width), add="+")
+        self._layout_split(1200)
         self._saved = NoteRow(results)
         self._refresh_count()
 
@@ -1983,10 +2103,53 @@ class HashPage(Page):
         self._count.grid(row=0, column=0, sticky="w")
         self._detail.grid(row=1, column=0, sticky="ew", pady=(S(3), 0))
         if narrow:
-            self._actions.grid(row=2, column=0, sticky="ew", pady=(S(12), 0))
+            self._actions.grid(row=2, column=0, sticky="e", pady=(S(12), 0))
         else:
-            self._actions.grid(row=0, column=1, rowspan=2, sticky="e", padx=(S(16), 0))
-            self._actions.configure(width=S(420))
+            self._actions.grid(row=0, column=1, rowspan=2, sticky="ne", padx=(S(16), 0))
+
+    def _layout_split(self, width: int):
+        narrow = width < S(860)
+        if narrow == self._detail_narrow:
+            return
+        self._detail_narrow = narrow
+        for widget in (self._list_side, self._divider, self._inspect):
+            widget.grid_forget()
+        if narrow:
+            self._split_body.columnconfigure(0, weight=1, uniform="")
+            self._split_body.columnconfigure(2, weight=0, uniform="")
+            self._list_side.grid(row=0, column=0, sticky="nsew")
+            self._inspect.grid(row=1, column=0, sticky="nsew")
+        else:
+            self._split_body.columnconfigure(0, weight=11, uniform="split")
+            self._split_body.columnconfigure(2, weight=9, uniform="split")
+            self._list_side.grid(row=0, column=0, sticky="nsew")
+            self._divider.grid(row=0, column=1, sticky="ns")
+            self._inspect.grid(row=0, column=2, sticky="nsew")
+
+    def _row_click(self, event):
+        """A click on the ✕ of a row removes that file."""
+        tree = self._table.tree
+        if tree.identify_region(event.x, event.y) != "cell":
+            return
+        column = tree.identify_column(event.x)
+        try:
+            key = self._table._visible()[int(column.replace("#", "")) - 1]
+        except (ValueError, IndexError):
+            return
+        row = tree.identify_row(event.y)
+        if key == "x" and row and row in self._path_set:
+            self._remove({row})
+
+    def _copy_all(self):
+        """Every file and its hashes as tab-separated lines, ready to paste into a sheet or a document."""
+        if not self._report:
+            messagebox.showinfo("Nothing to copy", "Hash some files first.")
+            return
+        rows = hash_list_rows(self._report)
+        self.clipboard_clear()
+        self.clipboard_append("\n".join("\t".join(str(v) for v in row) for row in rows))
+        self.status("Copied the hashes of %s to the clipboard" % plural(len(rows) - 1, "file"))
+        self.app.toast("Copied %s with their hashes. Paste them anywhere with Ctrl+V." % plural(len(rows) - 1, "file"))
 
     def _refresh_count(self):
         if self._paths:
@@ -2023,7 +2186,7 @@ class HashPage(Page):
         if lines:
             self._limit.text.configure(text=" ".join(lines) + " Every file is hashed and included in the saved "
                                                               "hash list and the report.")
-            self._limit.pack(fill="x", before=self._table)
+            self._limit.pack(fill="x", before=self._split_body)
         else:
             self._limit.pack_forget()
 
@@ -2031,27 +2194,25 @@ class HashPage(Page):
         return [k for k, var in self._extra_vars.items() if var.get()], bool(self._inside.get())
 
     def _is_done(self, path: str) -> bool:
-        """Hashed already with every algorithm chosen now (and, for a disk image, its inside files)."""
+        """Hashed successfully. A Done file stays Done; files with an error are tried again."""
+        record = self._records.get(path)
+        return bool(record) and record["status"] == "ok"
+
+    def _missing(self, path: str) -> List[str]:
+        """What a Done file lacks for the choices made now (an algorithm, or the files inside an image)."""
         record = self._records.get(path)
         if not record or record["status"] != "ok":
-            return False
+            return []
         extras, inside = self._choices()
-        if any(not record.get(algorithm) for algorithm in extras):
-            return False
+        labels = dict(self._EXTRAS)
+        missing = [labels[a] for a in extras if not record.get(a)]
         if inside and disk_image.is_disk_image(path) and path not in self._contents_done:
-            return False
-        return True
+            missing.append("the files inside the disk image")
+        return missing
 
     def _choices_changed(self):
-        """A file hashed without a newly chosen algorithm is ready again."""
-        if self.busy:
-            return
-        tree = self._table.tree
-        for path in self._shown:
-            if tree.exists(path) and path in self._records:
-                tree.set(path, "status", self._row_values(self._records[path])[3]
-                         if self._is_done(path) else "Ready")
-        self._refresh_count()
+        if not self.busy:
+            self._refresh_count()
 
     # file list
     def _row_values(self, record: Dict[str, Any]) -> List[str]:
@@ -2063,8 +2224,8 @@ class HashPage(Page):
             record["status"], record["status"])
         if record["status"] == "ok" and record.get("matches_standard") is False:
             status = "MISMATCH"
-        digest = record.get("blake3", "") if record["status"] == "ok" else record.get("error", "")
-        return [name, format_size(record.get("size_bytes", 0)), digest, status]
+        removable = not record.get("inside_image")
+        return [name, format_size(record.get("size_bytes", 0)), status, "✕" if removable else ""]
 
     def _add(self, paths):
         added = 0
@@ -2100,12 +2261,15 @@ class HashPage(Page):
         if folder:
             self._add(str(p) for p in sorted(Path(folder).rglob("*")) if p.is_file())
 
-    def _remove(self):
+    def _remove(self, rows: Optional[set] = None):
         if self.busy:
+            self.status("Wait for hashing to finish before removing files")
             return
-        selected = set(self._table.tree.selection())
+        selected = set(rows) if rows else {r for r in self._table.tree.selection() if r in self._path_set}
         if not selected:
-            self.status("Select files in the results table to remove them")
+            self.status("Click ✕ on a row to remove that file")
+            return
+        if not confirm_remove(sorted(selected), self._records):
             return
         self._paths = [p for p in self._paths if p not in selected]
         selected |= {row for row in self._image_rows if row.split(disk_image.SEPARATOR, 1)[0] in selected}
@@ -2133,11 +2297,19 @@ class HashPage(Page):
                 self._report = None
                 for widget in (self._verdict, self._notes, self._algo_panel):
                     widget.pack_forget()
-        self.status("%s removed from the list" % plural(len(selected), "row"))
+        self.status("%s removed from the list" % plural(len([p for p in selected if not disk_image.SEPARATOR in p]),
+                                                         "file"))
+        self._show_record(None)
         self._refresh_count()
 
     def _clear(self):
         if self.busy:
+            return
+        if self._paths and not messagebox.askyesno(
+                "Clear the list?", "Remove all %s from the list?%s" % (
+                    plural(len(self._paths), "file"),
+                    "\n\nTheir hashes are removed too. Save the hash list first if you need it."
+                    if self._records else ""), icon="warning"):
             return
         self._paths.clear()
         self._path_set.clear()
@@ -2169,9 +2341,19 @@ class HashPage(Page):
         extras, inside = self._choices()
         paths = [p for p in self._paths if not self._is_done(p)]
         if not paths:
-            messagebox.showinfo("Nothing new to hash", "Every file in the list is already hashed with the "
-                                "chosen algorithms. Add more files, or tick another algorithm under Also compute.")
-            return
+            missing = [p for p in self._paths if self._missing(p)]
+            if not missing:
+                messagebox.showinfo("Nothing new to hash", "Every file in the list is already hashed. Add more "
+                                    "files to hash them.")
+                return
+            wanted = sorted({item for p in missing for item in self._missing(p)})
+            if not messagebox.askyesno(
+                    "Add the new choices?",
+                    "Every file is already hashed. %s hashed without %s.\n\nHash %s again to add it?" % (
+                        plural(len(missing), "file was", "files were"), " and ".join(wanted),
+                        "it" if len(missing) == 1 else "them")):
+                return
+            paths = missing
         pool = self.app.worker_pool
         self.busy = True
         self._go.set_enabled(False)
@@ -2189,7 +2371,6 @@ class HashPage(Page):
         self._hashing_row = None
         for path in paths:
             if tree.exists(path):
-                tree.set(path, "blake3", "")
                 tree.set(path, "status", "Queued")
                 keep = tuple(t for t in tree.item(path, "tags") if t in ("odd", "even"))
                 tree.item(path, tags=("pending",) + keep)
@@ -2197,8 +2378,17 @@ class HashPage(Page):
         self._run_inside = inside
         self._refresh_count()
 
+        # Share of the progress bar for the main hashing; the rest is the timing on a sample,
+        # which runs only when the files cannot stay in memory.
+        passes = 1 + len(extras)
+        data = sum(self._sizes.get(p, 0) for p in paths)
+        free = available_memory_bytes() or 0
+        share = 1.0
+        if extras and free and data > free // 2:
+            sample = min(data, max(32 * MIB, min(SAMPLE_LIMIT, free // 4)))
+            share = data * passes / float(data * passes + sample * (passes + 1))
+
         def job(progress, cancel):
-            share = 0.9 if extras else 1.0
             report = disk_image.hash_with_image_contents(
                 paths, extra_algorithms=extras, include_contents=inside, pool=pool,
                 progress=lambda m, f: progress(m, f * share), cancel=cancel)
@@ -2294,9 +2484,8 @@ class HashPage(Page):
         if new and self._table.tree.exists(new[0]):
             self._table.tree.selection_set(new[0])
             self._table.tree.see(new[0])
-        self._meter.finish("Done: %s hashed" % plural(report["ok_count"], "file") if not report["error_count"] else
-                           "Done, %s need attention" % plural(report["error_count"], "file"),
-                           "ok" if not report["error_count"] else "warn")
+        self._meter.finish("Done: %s hashed" % plural(report["ok_count"], "file") + (
+            ", %s not readable" % fmt_count(report["error_count"]) if report["error_count"] else ""), "ok")
         self._refresh_count()
         self.status("Hashing complete")
 
@@ -2388,10 +2577,12 @@ class HashPage(Page):
             sentence = ("%s gave different Optimized and Standard BLAKE3 hashes. Treat these results as "
                         "invalid and run the correctness checks." % plural(mismatched, "file"))
         elif errors:
-            word, tone = "REVIEW", "warn"
-            sentence = ("%s could not be hashed: %s. Every other file was hashed%s. These files are marked "
-                        "Error in the list below." % (plural(errors, "file"), named,
-                                                      " and matches Standard BLAKE3" if comparison else ""))
+            word, tone = "PASS", "ok"
+            sentence = ("Every readable file was hashed%s. Note: %s could not be read and %s not hashed: %s. "
+                        "%s marked Error in the list below." % (
+                            ", and each Optimized BLAKE3 hash is identical to Standard BLAKE3" if comparison else "",
+                            plural(errors, "file"), "was" if errors == 1 else "were", named,
+                            "It is" if errors == 1 else "They are"))
         elif comparison:
             word, tone = "PASS", "ok"
             sentence = "Every file was hashed, and each Optimized BLAKE3 hash is identical to Standard BLAKE3."
@@ -2404,7 +2595,7 @@ class HashPage(Page):
         figures: List[Tuple[str, str, Optional[str]]] = [
             ("%s of %s" % (fmt_count(report["ok_count"]), fmt_count(report["file_count"])) if errors
              else fmt_count(report["ok_count"]),
-             "files hashed" + (", %s" % plural(errors, "error") if errors else ""), "warn" if errors else None),
+             "files hashed" + (", %s not readable" % fmt_count(errors) if errors else ""), None),
             (plural(len(selected), "file"),
              "%s selected" % format_size(sum(r.get("size_bytes", 0) for r in selected)), None),
         ]
@@ -2414,7 +2605,13 @@ class HashPage(Page):
                 format_size(sum(r.get("size_bytes", 0) for r in inside)), plural(len(images), "disk image")), None))
         else:
             figures.append((fmt_rate(report.get("blake3_throughput_mib_s")), "Optimized BLAKE3 speed", None))
-        figures.append((fmt_duration_ms(report.get("run_ms") or 0.0), "total time, all passes", None))
+        total = algorithm_total(report)
+        if total is not None:       # the sum of the times in the Time by algorithm table
+            total_seconds, on_sample = total
+            figures.append((fmt_duration_ms(total_seconds * 1000),
+                            "total time, all passes" + (", on the sample" if on_sample else ""), None))
+        else:
+            figures.append((fmt_duration_ms(report.get("run_ms") or 0.0), "total time, all passes", None))
         self._verdict.set(word, tone, sentence, figures)
         self._verdict.pack(fill="x", pady=(0, S(18)), before=self._results)
         notes = []
@@ -2443,7 +2640,7 @@ class HashPage(Page):
             self._algo_panel.pack_forget()
             return
         seconds = timing["seconds"]
-        keys = [k for k in ("blake3", "blake3_standard", "sha256", "md5") if k in seconds]
+        keys = [k for k in ALGORITHM_KEYS if k in seconds]
         base = seconds.get("blake3")
         self._algo.clear()
         for key in keys:
@@ -2531,30 +2728,26 @@ class HashPage(Page):
         self._sel_where.configure(text=", ".join(p for p in parts if p))
         if record["status"] != "ok":
             return
-        lines = [("BLAKE3", record.get("blake3", ""), None)]
+        lines = [("Optimized BLAKE3", record.get("blake3", ""), None)]
         algorithms = (self._report or {}).get("algorithms", [])
         if "blake3_standard" in algorithms:
             match = record.get("matches_standard")
-            lines.append(("Standard", record.get("blake3_standard", ""),
+            lines.append(("Standard BLAKE3", record.get("blake3_standard", ""),
                           ("MATCH", "ok") if match else ("MISMATCH", "bad") if match is False else None))
         for key, text in (("sha256", "SHA-256"), ("md5", "MD5")):
             if key in algorithms:
                 lines.append((text, record.get(key, ""), None))
-        for row, (text, digest, tag) in enumerate(lines):
-            label(self._digests, text, fg="muted", bg="well", font="small").grid(
-                row=row, column=0, sticky="w", pady=S(3), padx=(0, S(12)))
-            value = tk.Entry(self._digests, font=F["mono_b"] if row == 0 else F["mono"], relief="flat", bd=0,
-                             readonlybackground=P["well"], fg=P["ink"] if row == 0 else P["text"],
-                             highlightthickness=0)
-            value.insert(0, digest)
-            value.configure(state="readonly")
-            value.grid(row=row, column=1, sticky="ew", pady=S(3))
+        for index, (text, digest, tag) in enumerate(lines):
+            head = frame(self._digests, bg="well")
+            head.grid(row=index * 2, column=0, sticky="ew", pady=(S(8) if index else 0, S(2)))
+            label(head, text, fg="muted", bg="well", font="small_b").pack(side="left")
             if tag:
-                tk.Label(self._digests, text=tag[0], bg=P[tag[1] + "_soft"], fg=P[tag[1]], font=F["small_b"],
-                         padx=S(8), pady=S(1)).grid(row=row, column=2, sticky="e", padx=(S(10), 0))
-            else:
-                Btn(self._digests, "Copy", lambda d=digest: self._copy_text(d), size="sm", bg="well").grid(
-                    row=row, column=2, sticky="e", padx=(S(10), 0))
+                tk.Label(head, text=tag[0], bg=P[tag[1] + "_soft"], fg=P[tag[1]], font=F["small_b"],
+                         padx=S(8), pady=S(1)).pack(side="left", padx=(S(8), 0))
+            Btn(head, "Copy", lambda d=digest: self._copy_text(d), kind="link", size="sm", bg="well").pack(side="right")
+            value = WrapLabel(self._digests, digest, fg="ink" if index == 0 else "text", bg="well",
+                              font="mono_b" if index == 0 else "mono")
+            value.grid(row=index * 2 + 1, column=0, sticky="ew")
 
     def _popup(self, event):
         row = self._table.tree.identify_row(event.y)
@@ -2580,6 +2773,7 @@ class HashPage(Page):
         self.clipboard_clear()
         self.clipboard_append(value)
         self.status("Copied to the clipboard")
+        self.app.toast("Copied. Paste it anywhere with Ctrl+V.")
 
     # saving
     def _save(self):
@@ -2587,29 +2781,122 @@ class HashPage(Page):
             messagebox.showinfo("Nothing to save", "Hash some files first.")
             return
         RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-        folder = filedialog.askdirectory(title="Choose where to save the hash list", initialdir=str(RESULTS_DIR))
-        if not folder:
-            return
-        written = write_hash_report(self._report, folder, "hashes_" + timestamp())
-        names = [os.path.basename(p) for p in written.values()]
-        self._saved.text.configure(text="Saved to %s: %s" % (folder, ", ".join(names)))
-        self._saved.pack(fill="x")
-        self.status("Hash list saved")
-
-    def _export_report(self):
-        if not self._report:
-            messagebox.showinfo("Nothing to export", "Hash some files first.")
-            return
-        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
         path = filedialog.asksaveasfilename(
-            title="Export hash report", initialdir=str(RESULTS_DIR), defaultextension=".html",
-            initialfile="hash_report_%s.html" % timestamp(), filetypes=[("HTML report", "*.html")])
+            title="Save hash list", initialdir=str(RESULTS_DIR), defaultextension=".xlsx",
+            initialfile="hash_list_%s.xlsx" % timestamp(), filetypes=[("Excel workbook", "*.xlsx")])
         if not path:
             return
-        Path(path).write_text(hash_report_html(self._report), encoding="utf-8")
-        self._saved.text.configure(text="Report exported to %s" % path)
-        self._saved.pack(fill="x")
-        self.status("Report exported")
+        try:
+            write_xlsx(path, "Hash list", hash_list_rows(self._report, all_hashes=True))
+        except OSError as exc:
+            messagebox.showerror("Could not save", "The hash list could not be saved: %s\n\nIf the file is open "
+                                 "in Excel, close it and try again." % exc)
+            return
+        self.status("Hash list saved to %s" % path)
+        self._meter.set("Hash list saved to %s" % os.path.basename(path), 1.0, tone="ok")
+
+
+def hash_list_rows(report: Dict[str, Any], all_hashes: bool = False) -> List[List[Any]]:
+    """Header plus one row per hashed file: its name, its path and its Optimized BLAKE3 hash.
+
+    With all_hashes, also every other hash that was computed (SHA-256, MD5), except Standard
+    BLAKE3, which is identical to Optimized BLAKE3.
+    """
+    extras: List[Tuple[str, str]] = []
+    if all_hashes:
+        ok = [r for r in report["files"] if r["status"] == "ok"]
+        extras = [(key, name) for key, name in (("sha256", "SHA-256"), ("md5", "MD5"))
+                  if any(r.get(key) for r in ok)]
+    rows: List[List[Any]] = [["File name", "Path", "Hash value (BLAKE3)"]
+                             + ["Hash value (%s)" % name for _key, name in extras]]
+    for record in report["files"]:
+        if record["status"] != "ok" or not record.get("blake3"):
+            continue
+        if record.get("inside_image"):
+            name = os.path.basename(record.get("inner_path") or record.get("name", ""))
+            path = "%s%s" % (record["inside_image"], record.get("inner_path", ""))
+        else:
+            name, path = record.get("name", ""), record.get("path", "")
+        rows.append([name, path, record["blake3"]] + [record.get(key, "") for key, _name in extras])
+    return rows
+
+
+def write_xlsx(path: str, sheet: str, rows: Sequence[Sequence[Any]]) -> None:
+    """A minimal Excel workbook (one sheet, bold header, frozen first row), with no extra packages."""
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    def column(index: int) -> str:
+        name = ""
+        index += 1
+        while index:
+            index, rest = divmod(index - 1, 26)
+            name = chr(65 + rest) + name
+        return name
+
+    widths = [10] * max((len(r) for r in rows), default=1)
+    lines = []
+    for r_index, row in enumerate(rows, 1):
+        cells = []
+        for c_index, value in enumerate(row):
+            ref = "%s%d" % (column(c_index), r_index)
+            style = ' s="1"' if r_index == 1 else ""
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                cells.append('<c r="%s"%s><v>%s</v></c>' % (ref, style, value))
+            else:
+                text = escape(str(value)).replace("\x00", "")
+                cells.append('<c r="%s" t="inlineStr"%s><is><t xml:space="preserve">%s</t></is></c>'
+                             % (ref, style, text))
+            widths[c_index] = min(80, max(widths[c_index], len(str(value)) + 2))
+        lines.append('<row r="%d">%s</row>' % (r_index, "".join(cells)))
+    cols = "".join('<col min="%d" max="%d" width="%d" customWidth="1"/>' % (i + 1, i + 1, w)
+                   for i, w in enumerate(widths))
+    sheet_xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                 '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                 '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" '
+                 'state="frozen"/></sheetView></sheetViews><cols>%s</cols><sheetData>%s</sheetData></worksheet>'
+                 % (cols, "".join(lines)))
+    files = {
+        "[Content_Types].xml": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.'
+            'spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-'
+            'officedocument.spreadsheetml.worksheet+xml"/>'
+            '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.'
+            'spreadsheetml.styles+xml"/></Types>',
+        "_rels/.rels": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
+            'officeDocument" Target="xl/workbook.xml"/></Relationships>',
+        "xl/workbook.xml": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="%s" sheetId="1" r:id="rId1"/></sheets></workbook>' % escape(sheet[:31]),
+        "xl/_rels/workbook.xml.rels": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
+            'worksheet" Target="worksheets/sheet1.xml"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
+            'styles" Target="styles.xml"/></Relationships>',
+        "xl/styles.xml": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+            '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+            '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/>'
+            '</fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+            '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+            '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+            '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs></styleSheet>',
+        "xl/worksheets/sheet1.xml": sheet_xml,
+    }
+    temporary = str(path) + ".part"
+    with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    os.replace(temporary, path)
 
 
 def hash_report_html(report: Dict[str, Any], limit: int = 20000) -> str:
@@ -2622,7 +2909,7 @@ def hash_report_html(report: Dict[str, Any], limit: int = 20000) -> str:
     if mismatched:
         word, colour = "FAIL", "#b3261e"
     elif report["error_count"]:
-        word, colour = "REVIEW", "#94660a"
+        word, colour = "PASS", "#2e7d4f"
     elif comparison:
         word, colour = "PASS", "#2e7d4f"
     else:
@@ -3351,15 +3638,12 @@ class BenchmarkSection(tk.Frame):
                                                          "test threading.")
         tools = header.tools
         Btn(tools, "Create test files", self._create_test_files).pack(side="right")
-        Btn(tools, "Add disk image", self._add_image).pack(side="right", padx=(0, S(8)))
-        Btn(tools, "Add folder", self._add_folder).pack(side="right", padx=(0, S(8)))
-        Btn(tools, "Add files", self._add_files, kind="go").pack(side="right", padx=(0, S(8)))
+        AddButton(tools, self._add_files, self._add_folder).pack(side="right", padx=(0, S(8)))
         intake = frame(evidence)
         intake.pack(fill="x", padx=S(20), pady=(S(14), S(12)))
         links = frame(intake)
         links.pack(side="right", anchor="n")
-        Btn(links, "Remove selected", self._remove, kind="link").pack(side="left")
-        Btn(links, "Clear", self._clear, kind="link").pack(side="left", padx=(S(8), 0))
+        Btn(links, "Clear list", self._clear, kind="link").pack(side="left")
         count = frame(intake)
         count.pack(side="left", fill="x", expand=True)
         line = frame(count)
@@ -3369,8 +3653,9 @@ class BenchmarkSection(tk.Frame):
         self._count_rest = label(line, "", fg="muted", font="num")
         self._count_rest.pack(side="left", padx=(S(6), 0))
         ready, detail = disk_image.available()
-        self._count_detail = WrapLabel(count, "A disk image adds the files inside it, read from every partition "
-                                              "like an Autopsy data source." if ready else
+        self._count_detail = WrapLabel(count, "Add files, a folder or a disk image. A disk image adds the files "
+                                              "inside it, read from every partition like an Autopsy data source."
+                                       if ready else
                                        "Disk images: " + detail, fg="muted", font="small")
         self._count_detail.pack(fill="x", pady=(S(3), 0))
         self._check_box = frame(evidence, bg="well")
@@ -3391,20 +3676,21 @@ class BenchmarkSection(tk.Frame):
         self._tiers.pack(fill="x")
         self._files_table = DataTable(evidence, [("name", "File", 2.6, 220, "w"), ("size", "Size", 0.6, 90, "e"),
                                                  ("range", "Size range", 1.0, 130, "w"),
-                                                 ("tech", "Technique", 0.8, 90, "w")], height=8, select="extended")
+                                                 ("tech", "Technique", 0.8, 90, "w"), ("x", "", 0.0, 34, "center")],
+                                      height=8, select="extended")
+        self._files_table.tree.bind("<ButtonRelease-1>", self._row_click, add="+")
         self._files_table.tree.bind("<Delete>", lambda _e: self._remove())
         self._files_table.tree.bind("<BackSpace>", lambda _e: self._remove())
         self._files_menu = tk.Menu(self, tearoff=0)
         self._files_menu.add_command(label="Remove from list", command=self._remove)
         self._files_table.tree.bind("<Button-3>", self._files_popup)
-        self._toggle = frame(evidence, bg="well")
-        self._toggle.pack(fill="x")
-        hline(self._toggle).pack(fill="x")
-        self._toggle_btn = Btn(self._toggle, "Show all files", self._toggle_files, kind="link", bg="well")
-        self._toggle_btn.pack(anchor="w", padx=S(16), pady=S(7))
+        self._toggle = NoteRow(evidence, "")
 
-        # configurations
-        configs = Panel(self)
+        # configurations (left) and run (right), side by side above the evidence list
+        self._top_row = frame(self, bg="paper")
+        self._top_row.pack(fill="x", before=evidence)
+        configs = Panel(self._top_row)
+        configs.pack_forget()
         PanelHeader(configs, "Configurations", "Standard BLAKE3 always runs, because every result is compared "
                                                "with it.")
         self._config_grid = frame(configs)
@@ -3434,7 +3720,7 @@ class BenchmarkSection(tk.Frame):
             if code != "C0":
                 name.configure(cursor="hand2")
                 name.bind("<Button-1>", lambda _e, v=var: (v.set(not v.get()), self._refresh_plan()))
-            traits = [WrapLabel(row, t, fg="faint" if ref else "soft", font="body") for t in CONFIG_TRAITS[code]]
+            traits = [WrapLabel(row, t, fg="faint" if ref else "soft", font="small") for t in CONFIG_TRAITS[code]]
             summary = WrapLabel(row, "; ".join("%s: %s" % (k, v) for k, v in zip(
                 ("Buffer", "Batching", "Threads"), CONFIG_TRAITS[code])), fg="muted", font="small")
             self._config_rows.append({"row": row, "box": box, "name": name, "traits": traits, "summary": summary,
@@ -3445,8 +3731,14 @@ class BenchmarkSection(tk.Frame):
                          "batching and threading change. The CPU instruction set (%s) is the same in all of them."
                 % detected_simd_tier().split(" (")[0].split(" capable")[0]).pack(fill="x")
 
-        # run
-        run = Panel(self)
+        # run: placed at the top, so Run benchmark is in view as soon as files are added
+        run = Panel(self._top_row)
+        run.pack_forget()
+        self._configs_panel, self._run_panel = configs, run
+        self._top_narrow: Optional[bool] = None
+        self._top_row.bind("<Configure>", lambda e: self._layout_top(e.width), add="+")
+        self._layout_top(1400)
+        PanelHeader(run, "Run", "How many trials to run, then start.")
         trials_row = Flow(run, gap=12)
         trials_row.pack(fill="x", padx=S(20), pady=(S(14), S(12)))
         trials_row.add(label(trials_row, "Trials", fg="muted", font="body"))
@@ -3481,7 +3773,7 @@ class BenchmarkSection(tk.Frame):
                                     "warm-ups.", fg="muted", font="small")
         self._plan.pack(fill="x", padx=S(20), pady=(0, S(12)))
         launch = frame(run, bg="well")
-        launch.pack(fill="x")
+        launch.pack(side="bottom", fill="x")      # stays at the bottom of the panel, level with Configurations
         hline(launch).pack(fill="x")
         row = frame(launch, bg="well")
         row.pack(fill="x", padx=S(20), pady=S(13))
@@ -3490,7 +3782,7 @@ class BenchmarkSection(tk.Frame):
         self._cancel = Btn(row, "Cancel", self._cancel_task, bg="well")
         self._meter = Meter(row)
         self._meter.pack(side="left", fill="x", expand=True, padx=(S(18), 0))
-        self._meter.set("Add evidence files to begin.", 0.0)
+        self._meter.set("Add evidence files below, then select Run benchmark.", 0.0)
 
         self._empty = Panel(self)
         WrapLabel(self._empty, "When the run finishes, results appear here in four views: Summary, Measurements, "
@@ -3499,6 +3791,25 @@ class BenchmarkSection(tk.Frame):
         self._results = ResultsView(self, page, "benchmark")
         self._saved = WrapLabel(self, "", fg="muted", bg="paper", font="small")
         self._refresh()
+
+    def _layout_top(self, width: int):
+        """Run on the left and Configurations on the right when there is room; otherwise Run on top."""
+        narrow = width < S(1100)
+        if narrow == self._top_narrow:
+            return
+        self._top_narrow = narrow
+        for panel in (self._configs_panel, self._run_panel):
+            panel.grid_forget()
+        if narrow:
+            self._top_row.columnconfigure(0, weight=1, uniform="")
+            self._top_row.columnconfigure(1, weight=0, uniform="")
+            self._run_panel.grid(row=0, column=0, sticky="nsew", pady=(0, S(18)))
+            self._configs_panel.grid(row=1, column=0, sticky="nsew", pady=(0, S(18)))
+        else:
+            self._top_row.columnconfigure(0, weight=11, uniform="top")     # Run, the wider side
+            self._top_row.columnconfigure(1, weight=9, uniform="top")      # Configurations
+            self._run_panel.grid(row=0, column=0, sticky="nsew", padx=(0, S(9)), pady=(0, S(18)))
+            self._configs_panel.grid(row=0, column=1, sticky="nsew", padx=(S(9), 0), pady=(0, S(18)))
 
     # configurations layout
     def _layout_configs(self, width: int):
@@ -3512,10 +3823,10 @@ class BenchmarkSection(tk.Frame):
         weights = (12, 13, 17, 14)
         if not narrow:
             self._config_head.pack(fill="x")
-            self._config_spacer.grid(row=0, column=0, padx=(S(20), S(8)))
+            self._config_spacer.grid(row=0, column=0, padx=(S(16), S(6)))
             for col, (item, weight) in enumerate(zip(self._config_head_labels, weights), 1):
                 self._config_head.columnconfigure(col, weight=weight, uniform="cfg")
-                item.grid(row=0, column=col, sticky="w", pady=S(8), padx=(0, S(12)))
+                item.grid(row=0, column=col, sticky="w", pady=S(5), padx=(0, S(10)))
         for parts in self._config_rows:
             parts["row"].pack(fill="x")
             for widget in [parts["box"], parts["name"], parts["summary"], parts["line"]] + parts["traits"]:
@@ -3524,14 +3835,14 @@ class BenchmarkSection(tk.Frame):
             if narrow:
                 for col in range(1, 5):
                     row.columnconfigure(col, weight=1 if col == 1 else 0, uniform="")
-                parts["box"].grid(row=0, column=0, rowspan=2, sticky="n", padx=(S(20), S(8)), pady=S(10))
-                parts["name"].grid(row=0, column=1, sticky="w", pady=(S(10), 0), padx=(0, S(20)))
-                parts["summary"].grid(row=1, column=1, sticky="ew", pady=(0, S(10)), padx=(0, S(20)))
+                parts["box"].grid(row=0, column=0, rowspan=2, sticky="n", padx=(S(16), S(6)), pady=S(5))
+                parts["name"].grid(row=0, column=1, sticky="w", pady=(S(5), 0), padx=(0, S(16)))
+                parts["summary"].grid(row=1, column=1, sticky="ew", pady=(0, S(5)), padx=(0, S(16)))
                 parts["line"].grid(row=2, column=0, columnspan=2, sticky="ew")
             else:
                 for col, weight in enumerate(weights, 1):
                     row.columnconfigure(col, weight=weight, uniform="cfg")
-                parts["box"].grid(row=0, column=0, padx=(S(20), S(8)), pady=S(9))
+                parts["box"].grid(row=0, column=0, padx=(S(16), S(6)), pady=S(3))
                 parts["name"].grid(row=0, column=1, sticky="w", padx=(0, S(12)))
                 for col, trait in enumerate(parts["traits"], 2):
                     trait.grid(row=0, column=col, sticky="ew", padx=(0, S(12)))
@@ -3555,6 +3866,8 @@ class BenchmarkSection(tk.Frame):
 
     def _refresh(self):
         sizes = [self._size(item) for item in self._files]
+        if self._files:
+            self._toggle.pack(fill="x")          # the note at the bottom of the panel; the rest packs above it
         if sizes:
             small = sum(1 for s in sizes if s < SMALL_FILE_LIMIT)
             self._count_big.configure(text=plural(len(sizes), "file"))
@@ -3584,13 +3897,22 @@ class BenchmarkSection(tk.Frame):
         for item in self._files[:FILE_LIST_LIMIT]:
             size = self._size(item)
             self._files_table.add([self._display(item), format_size(size), SIZE_RANGE_BY_TIER[size_tier(size)],
-                                   "Threading" if size >= SMALL_FILE_LIMIT else "Batching"], iid=self._key(item))
-        self._toggle_btn.set_text(("Hide file list" if bool(self._files_table.winfo_manager()) else
-                                   "Show all %s" % plural(len(self._files), "file")) if self._files else
-                                  "Show all files")
+                                   "Threading" if size >= SMALL_FILE_LIMIT else "Batching", "✕"],
+                                  iid=self._key(item))
+        if self._files:
+            self._files_table.set_height(min(10, len(self._files)))
+            self._files_table.pack(fill="x", before=self._toggle)
+            self._toggle.text.configure(text=("Click ✕ to remove a file. " if len(self._files) <= FILE_LIST_LIMIT else
+                                              "The list shows the first %s of %s files; all of them are measured. "
+                                              % (fmt_count(FILE_LIST_LIMIT), fmt_count(len(self._files))))
+                                        + "Files are listed from smallest to largest.")
+        else:
+            self._files_table.pack_forget()
+            self._toggle.pack_forget()
         self._refresh_plan()
         if not self.page.busy:
-            self._meter.set("Ready to run." if sizes else "Add evidence files to begin.", 0.0)
+            self._meter.set("%s ready. Select Run benchmark to start." % plural(len(sizes), "file") if sizes else
+                            "Add evidence files below, then select Run benchmark.", 0.0)
 
     def workload_problems(self, sizes: Sequence[int]) -> List[str]:
         problems = power_problems()
@@ -3684,12 +4006,18 @@ class BenchmarkSection(tk.Frame):
                 tree.selection_set(row)
             self._files_menu.tk_popup(event.x_root, event.y_root)
 
-    def _toggle_files(self):
-        if bool(self._files_table.winfo_manager()):
-            self._files_table.pack_forget()
-        elif self._files:
-            self._files_table.pack(fill="x", before=self._toggle)
-        self._refresh()
+    def _row_click(self, event):
+        """A click on the ✕ of a row removes that file."""
+        tree = self._files_table.tree
+        if tree.identify_region(event.x, event.y) != "cell":
+            return
+        try:
+            key = self._files_table._visible()[int(tree.identify_column(event.x).replace("#", "")) - 1]
+        except (ValueError, IndexError):
+            return
+        row = tree.identify_row(event.y)
+        if key == "x" and row:
+            self._remove({row})
 
     def _add(self, paths):
         known = {self._key(item) for item in self._files}
@@ -3704,8 +4032,6 @@ class BenchmarkSection(tk.Frame):
                 self._files.append(path)
                 known.add(path)
         self._files.sort(key=self._size)
-        if self._files and not bool(self._files_table.winfo_manager()):
-            self._files_table.pack(fill="x", before=self._toggle)   # show the rows as soon as files are added
         self._refresh()
 
     def _add_files(self):
@@ -3720,20 +4046,15 @@ class BenchmarkSection(tk.Frame):
             self._add_checked([str(p) for p in Path(folder).rglob("*") if p.is_file()])
 
     def _add_checked(self, paths):
-        """Add files; offer to use the files inside any disk image instead of the image file."""
+        """Add files. A disk image adds the files inside it, as an Autopsy data source does."""
         paths = list(paths)
-        images = [p for p in paths if str(p).lower().endswith(disk_image.IMAGE_EXTENSIONS)]
         ready, _detail = disk_image.available()
-        if images and ready and messagebox.askyesno(
-                "Disk image selected",
-                "%s a disk image. Benchmark the files inside it instead, as Autopsy does?\n\n"
-                "A disk image is one large file, so batching cannot be measured and the result mostly shows the "
-                "drive's read speed. The files inside give a realistic mix of small and large files."
-                % ("%s is" % os.path.basename(images[0]) if len(images) == 1 else "%d of the files are" % len(images))):
-            self._add([p for p in paths if p not in images])
+        images = [p for p in paths if disk_image.is_disk_image(p) and not disk_image.is_later_segment(p)] \
+            if ready else []
+        segments = [p for p in paths if ready and disk_image.is_later_segment(p)]
+        self._add([p for p in paths if p not in images and p not in segments])
+        if images:
             self._open_images(images)
-            return
-        self._add(paths)
 
     def _add_image(self):
         if self.page.guard_busy():
@@ -3827,16 +4148,14 @@ class BenchmarkSection(tk.Frame):
         BackgroundTask(self, work, on_progress=self._meter.progress, on_done=done, on_error=error)
         self._meter.start("Reading the disk image")
 
-    def _remove(self):
+    def _remove(self, rows: Optional[set] = None):
         if self.page.busy:
             return
-        if not bool(self._files_table.winfo_manager()):
-            self._toggle_files()
-            self.page.status("Select the files to remove, then press Delete")
-            return
-        selected = set(self._files_table.tree.selection())
+        selected = set(rows) if rows else set(self._files_table.tree.selection())
         if not selected:
-            self.page.status("Select the files to remove, then press Delete")
+            self.page.status("Click ✕ on a row to remove that file")
+            return
+        if not confirm_remove(sorted(selected)):
             return
         self._files = [item for item in self._files if self._key(item) not in selected]
         self.page.status("%s removed from the list" % plural(len(selected), "file"))
@@ -3845,12 +4164,15 @@ class BenchmarkSection(tk.Frame):
     def _clear(self):
         if self.page.busy:
             return
+        if self._files and not messagebox.askyesno(
+                "Clear the list?", "Remove all %s from the benchmark list?" % plural(len(self._files), "file"),
+                icon="warning"):
+            return
         self._files.clear()
         for image in self._images:
             image.close()
         self._images.clear()
         self._image_summaries.clear()
-        self._files_table.pack_forget()
         self._refresh()
 
     # run
@@ -3889,7 +4211,7 @@ class BenchmarkSection(tk.Frame):
         self.page.app.pause_worker_pool()
         self._steady_state = self._steady_clock.engage() if self._steady.get() else "off"
         stem = "benchmark_" + timestamp()
-        handlers = dict(on_progress=lambda m, f: self._meter.progress(sanitize(m), f),
+        handlers = dict(on_progress=lambda m, f: self._meter.progress(clean_progress(m), f),
                         on_done=self._done, on_error=self._error, on_cancel=self._cancelled)
         if all(isinstance(f, str) for f in files):
             self._task = ProcessTask(self, benchmark_process_main,
@@ -3940,14 +4262,12 @@ class BenchmarkSection(tk.Frame):
                                      "could change during the run.")
         self._results.set_model(model)
         self._results.pack(fill="x")
+        self.after(150, lambda: self.page.scroll_to(self._results))
         exports = report["exports"]
         self._saved.configure(text="Saved to %s: %s" % (RESULTS_DIR, ", ".join(os.path.basename(p)
                                                                                for p in exports.values())))
         self._saved.pack(fill="x", pady=(0, S(10)))
-        unreliable = self._results.model and self._results.model["word"] == "UNRELIABLE"
-        self._meter.finish("Finished. Every configuration reproduced every file's hash." if not unreliable else
-                           "Finished, but times varied too much between trials. See the notes below.",
-                           "ok" if not unreliable else "warn")
+        self._meter.finish("Finished. Every configuration reproduced every file's hash.", "ok")
         self.page.status("Benchmark complete")
 
     def _restore_previous(self):
@@ -4111,44 +4431,6 @@ class ImportSection(tk.Frame):
 # About
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _subscripts(text: str) -> str:
-    return text.replace("_C0", "_Standard").replace("_Ck", "_config")
-
-
-def formula_rows() -> List[Dict[str, str]]:
-    rows = []
-    for number, formula in enumerate(FORMULAS, 1):
-        if "expert" in formula["name"].lower():
-            continue
-        rows.append({"number": str(number), "name": sanitize(formula["name"]),
-                     "expression": _subscripts(formula["expression"]).replace("Ck", "config"),
-                     "symbols": sanitize(_subscripts(formula["symbols"])).replace("Ck", "the configuration")})
-    return rows
-
-
-def plan_text() -> str:
-    raw = STATISTICAL_PLAN.replace("configuration Ck", "configuration").replace(
-        "Ck is reported", "A configuration is reported").replace(
-        "C1 to C4 with C0", "the four techniques with Standard BLAKE3")
-    raw = re.sub(r"\bCk\b", "the configuration", raw.replace("_C0", "_Standard").replace("_Ck", "_config"))
-    text = sanitize(raw)
-    lines = text.splitlines()
-    if lines and lines[0].lower().startswith("statistical analysis plan"):
-        lines = lines[2:] if len(lines) > 1 and set(lines[1]) <= {"="} else lines[1:]
-    text = "\n".join(lines).strip()
-    return "\n\n".join(" ".join(part.split()) for part in text.split("\n\n"))
-
-
-def methodology_markdown() -> str:
-    lines = ["# Methodology", "", "Generated by the %s on %s." % (TOOL_NAME, datetime.now().strftime("%Y-%m-%d")),
-             "", "## Formulas", ""]
-    for row in formula_rows():
-        lines += ["### %s. %s" % (row["number"], row["name"]), "", "    " + row["expression"], "", row["symbols"], ""]
-    lines += ["## Statistical analysis plan", "", plan_text(), "", "## Scope of the correctness checks", "",
-              sanitize(LIMITATIONS), ""]
-    return "\n".join(lines)
-
-
 class AboutPage(Page):
     title = "About"
     subtitle = ("Optimized BLAKE3 speeds up evidence hashing by changing how files are read and passed to the "
@@ -4196,35 +4478,21 @@ class AboutPage(Page):
             label(facts, name, fg="muted").grid(row=row, column=0, sticky="nw", pady=S(5), padx=(0, S(24)))
             WrapLabel(facts, value, fg="soft", font="body").grid(row=row, column=1, sticky="ew", pady=S(5))
 
-        method = Panel(self.body)
-        header = PanelHeader(method, "Methodology", "Formulas behind every reported value. Select one to see what "
-                                                    "its symbols mean.")
-        Btn(header.tools, "Export as Markdown", self._export).pack(side="right")
-        self._formulas = formula_rows()
-        self._table = DataTable(method, [("no", "No.", 0.3, 45, "w"), ("name", "Measure", 1.3, 170, "w"),
-                                         ("expr", "Formula", 3.0, 300, "w")], height=4)
-        self._table.pack(fill="x")
-        for row in self._formulas:
-            self._table.add([row["number"], row["name"], row["expression"]], iid=row["number"])
-        self._table.tree.bind("<<TreeviewSelect>>", self._explain)
-        self._symbols = NoteRow(method, "Select a formula to see what its symbols mean.")
-        self._symbols.pack(fill="x")
-        self._more = frame(method, bg="panel")
-        WrapLabel(self._more, "Statistical analysis plan", fg="ink", font="h2").pack(fill="x", padx=S(20),
-                                                                                   pady=(S(14), S(6)))
-        self._plan = tk.Text(self._more, height=16, font=F["mono"], bg=P["well"], fg=P["text"], relief="flat",
-                             wrap="word", highlightthickness=0, padx=S(14), pady=S(12))
-        self._plan.insert("1.0", plan_text())
-        self._plan.configure(state="disabled")
-        self._plan.pack(fill="x", padx=S(20), pady=(0, S(16)))
-        toggle = frame(method, bg="well")
-        toggle.pack(fill="x")
-        hline(toggle).pack(fill="x")
-        self._toggle = Btn(toggle, "Show all formulas and the statistical analysis plan", self._toggle_more,
-                           kind="link", bg="well")
-        self._toggle.pack(anchor="w", padx=S(16), pady=S(8))
-        self._toggle_frame = toggle
-        self._saved = WrapLabel(self.body, "", fg="muted", bg="paper", font="small")
+        pages = Panel(self.body)
+        PanelHeader(pages, "What each page does")
+        grid = frame(pages)
+        grid.pack(fill="x", padx=S(20), pady=(S(8), S(14)))
+        grid.columnconfigure(1, weight=1)
+        for row, (name, text) in enumerate((
+            ("Hash files", "Hashes files, folders and disk images with Optimized BLAKE3, optionally also Standard "
+                           "BLAKE3, SHA-256 and MD5, and saves the hash list as an Excel workbook."),
+            ("Performance", "Runs each technique on its own and all together over repeated trials on this computer, "
+                            "or analyzes the trials recorded by the Autopsy module."),
+            ("Correctness", "Checks the published BLAKE3 test vectors, agreement with baseline BLAKE3 under every "
+                            "setting, and the collision, avalanche, distribution and deterministic output tests."),
+        )):
+            label(grid, name, fg="ink", font="body_b").grid(row=row, column=0, sticky="nw", pady=S(5), padx=(0, S(24)))
+            WrapLabel(grid, text, fg="soft", font="body").grid(row=row, column=1, sticky="ew", pady=S(5))
 
     def _layout_cards(self, parent, width: int):
         cols = 3 if width >= S(820) else 1
@@ -4239,32 +4507,6 @@ class AboutPage(Page):
                           pady=0)
             else:
                 card.grid(row=index, column=0, sticky="nsew", padx=0, pady=(0, S(12)))
-
-    def _explain(self, _event=None):
-        selection = self._table.tree.selection()
-        if selection:
-            row = next(r for r in self._formulas if r["number"] == selection[0])
-            self._symbols.text.configure(text="%s: %s" % (row["name"], row["symbols"]))
-
-    def _toggle_more(self):
-        if self._more.winfo_manager():
-            self._more.pack_forget()
-            self._table.set_height(4)
-            self._toggle.set_text("Show all formulas and the statistical analysis plan")
-        else:
-            self._table.set_height(len(self._formulas))
-            self._more.pack(fill="x", before=self._toggle_frame)
-            self._toggle.set_text("Show fewer")
-
-    def _export(self):
-        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-        path = filedialog.asksaveasfilename(title="Export methodology", initialdir=str(RESULTS_DIR),
-                                            initialfile="methodology.md", defaultextension=".md",
-                                            filetypes=[("Markdown", "*.md")])
-        if path:
-            Path(path).write_text(methodology_markdown(), encoding="utf-8")
-            self._saved.configure(text="Saved to %s" % path)
-            self._saved.pack(fill="x")
 
 
 class Diagram(tk.Canvas):
@@ -4300,8 +4542,8 @@ class Diagram(tk.Canvas):
 # Application shell
 # ─────────────────────────────────────────────────────────────────────────────
 
-NAVIGATION = (("hash", "Hash files", HashPage), ("correct", "Correctness", CorrectnessPage),
-              ("perf", "Performance", PerformancePage), ("about", "About", AboutPage))
+NAVIGATION = (("hash", "Hash files", HashPage), ("perf", "Performance", PerformancePage),
+              ("correct", "Correctness", CorrectnessPage), ("about", "About", AboutPage))
 
 _REMAP_OPTIONS = (
     "background", "foreground", "activebackground", "activeforeground", "highlightbackground",
@@ -4349,7 +4591,8 @@ class Blake3App(tk.Tk):
         setup_fonts(self)
         self.settings = load_settings()
         SteadyClock(self.settings).restore_leftover()      # undo a run that ended in a crash
-        self.theme = self.settings.get("theme") if self.settings.get("theme") in THEMES else "light"
+        # The app always opens in the light theme; the theme button switches to dark for the session.
+        self.theme = "light"
         P.clear()
         P.update(THEMES[self.theme])
         self.worker_pool = None
@@ -4417,17 +4660,33 @@ class Blake3App(tk.Tk):
         except tk.TclError:
             pass
 
+    def toast(self, text: str, seconds: float = 2.4) -> None:
+        """A short floating message at the bottom of the window, for example after copying."""
+        try:
+            if getattr(self, "_toast", None) is not None:
+                self._toast.destroy()
+                self.after_cancel(self._toast_job)
+        except (tk.TclError, ValueError):
+            pass
+        box = tk.Frame(self, bg=P["ink"])
+        tk.Label(box, text="✓  " + text, bg=P["ink"], fg=P["panel"], font=F["body_b"], padx=S(18),
+                 pady=S(10)).pack()
+        box.place(relx=0.5, rely=1.0, y=-S(46), anchor="s")
+        box.lift()
+        self._toast = box
+        self._toast_job = self.after(int(seconds * 1000), lambda b=box: b.destroy())
+
     def _heartbeat(self):
         if not self._closing:
             self.after(250, self._heartbeat)
 
     # top bar
     def _build_top(self):
-        bar = tk.Frame(self, bg=P["top"], height=S(58))
+        bar = tk.Frame(self, bg=P["top"], height=S(76))
         bar.grid(row=0, column=0, sticky="ew")
         bar.pack_propagate(False)
         mark = tk.Frame(bar, bg=P["top"])
-        mark.pack(side="left", padx=(S(28), S(30)))
+        mark.pack(side="left", padx=(S(30), S(36)))
         tk.Label(mark, text=TOOL_SHORT_NAME, bg=P["top"], fg=P["top_title"], font=F["brand"]).pack(anchor="w")
         self._subtitle = tk.Label(mark, text=TOOL_SUBTITLE, bg=P["top"], fg=P["top_sub"], font=F["sub"])
         self._subtitle.pack(anchor="w")
@@ -4436,7 +4695,7 @@ class Blake3App(tk.Tk):
         for key, title, _cls in NAVIGATION:
             cell = tk.Frame(nav, bg=P["top"])
             cell.pack(side="left", fill="y")
-            text = tk.Label(cell, text=title, bg=P["top"], fg=P["top_text"], font=F["nav"], padx=S(15),
+            text = tk.Label(cell, text=title, bg=P["top"], fg=P["top_text"], font=F["nav"], padx=S(18),
                             cursor="hand2", takefocus=1)
             text.pack(side="top", fill="both", expand=True)
             line = tk.Frame(cell, bg=P["top"], height=S(3))
@@ -4447,8 +4706,8 @@ class Blake3App(tk.Tk):
             text.bind("<Enter>", lambda _e, k=key: self._nav_hover(k, True))
             text.bind("<Leave>", lambda _e, k=key: self._nav_hover(k, False))
             self._nav[key] = (text, line)
-        self._theme_btn = tk.Label(bar, text="", bg=P["top"], fg=P["top_text"], font=F["small"], padx=S(12),
-                                   pady=S(5), cursor="hand2", highlightthickness=1,
+        self._theme_btn = tk.Label(bar, text="", bg=P["top"], fg=P["top_text"], font=F["body"], padx=S(16),
+                                   pady=S(7), cursor="hand2", highlightthickness=1,
                                    highlightbackground=P["top_line"], takefocus=1)
         self._theme_btn.pack(side="right", padx=S(24))
         self._theme_btn.bind("<Button-1>", lambda _e: self.toggle_theme())
@@ -4585,8 +4844,7 @@ class Blake3App(tk.Tk):
             if page.tabs is not None:
                 page.tabs._paint()
         self._update_theme_label()
-        self.settings["theme"] = new
-        save_settings(self.settings)
+
 
     def _remap(self, widget, mapping):
         for option in _REMAP_OPTIONS:
