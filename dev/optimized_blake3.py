@@ -2086,6 +2086,8 @@ def _serve_path(
             config = CONFIGS_BY_KEY[STREAM_CONFIG_PROFILES[profile]]
             if _uses_queued_reads(config, path, size_bytes):
                 result = hash_file_queued(path, config, threads=threads)
+            elif config.adaptive_buffer and size_bytes >= MMAP_MIN_BYTES and not fits_in_memory(size_bytes):
+                result = _hash_large_sequential(path, config, threads)
             else:
                 result = hash_file_config(path, config, threads=threads)
         elif profile in ("md5", "sha1", "sha256"):
@@ -2103,10 +2105,30 @@ def _serve_path(
 
 
 def _uses_queued_reads(config: TechniqueConfig, path: str, size_bytes: int) -> bool:
-    """Queued reads for an adaptive-buffer profile on a large file on SSD storage."""
+    """Queued reads for an adaptive-buffer profile on a large file that can stay cached.
+
+    Only when the image fits in half of the free memory (fits_in_memory), where
+    it is read from the file cache. An image too large for that is read from the
+    drive by every pass, and parallel reads at several offsets then make hard
+    disks and USB drives seek (measured on PC.dd, 20 GiB, about 170 MiB/s drive:
+    Optimized BLAKE3 1.08x slower than the sequential passes). Such an image is
+    read sequentially instead (_hash_large_sequential).
+    """
     return (config.adaptive_buffer and size_bytes >= MMAP_MIN_BYTES
+            and fits_in_memory(size_bytes)
             and not prefers_sequential_io(path)
             and direct_read_queue(adaptive_chunk_size(size_bytes)) > 1)
+
+
+def _hash_large_sequential(path: str, config: TechniqueConfig, threads: Optional[int]) -> HashResult:
+    """Adaptive-buffer profile on an image that cannot stay cached: one sequential
+    pass with a background thread reading the next Table 7 buffer while all
+    cores hash the current one, so the drive is read in order like the other
+    passes, and hashing overlaps the reading."""
+    result = hash_file_config(path, config, threads=threads, allow_mmap=False)
+    result.io_strategy = result.io_strategy.replace(
+        "mapping disabled", "sequential read, larger than half of free memory")
+    return result
 
 
 def hash_file_queued(path: os.PathLike[str] | str, config: TechniqueConfig, *,
