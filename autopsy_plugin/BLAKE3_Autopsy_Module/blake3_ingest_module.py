@@ -37,11 +37,18 @@ Test switches (environment variables, tuning only):
                          data stream in step after a read error (64 MiB)
   BLAKE3_WARMUP_MAX_BYTES  largest input given an untimed warm-up read
                          (default: half of physical memory)
+  BLAKE3_EVIDENCE_WARMUP_MAX_BYTES  largest evidence source given an untimed
+                         warm-up read (default: physical memory)
+  BLAKE3_DIRECT_EVIDENCE_READ  0 = always stream the evidence source through
+                         Autopsy; 1 (default) = the engine reads a raw
+                         single-file image (.dd, .raw, .img ...) directly
   BLAKE3_PENDING_CHUNK   files each ingest thread holds before hashing and
                          verifying them as one group (2000); memory only,
                          batching still follows Table 8 (32 files per request)
   BLAKE3_PROGRESS_INTERVAL  seconds between progress messages in the Ingest
                          Inbox (300; 0 turns them off)
+  BLAKE3_LIVE_POST_INTERVAL  seconds between live postings of hashed files to
+                         "Optimized BLAKE3" during ingest (5; 0 = only at the end)
 
   BLAKE3_POST_ARTIFACTS  0 = do not post BLAKE3 artifacts to the case (for
                          repeated trial runs on one case; timings unaffected)
@@ -234,6 +241,41 @@ WARMUP_MAX_BYTES = _environment_integer(
     "BLAKE3_WARMUP_MAX_BYTES",
     (_PHYSICAL_MEMORY // 2) if _PHYSICAL_MEMORY else 8 * 1024 * 1024 * 1024,
     minimum=0)
+# Evidence-source (whole-disk) warm-up limit. Without the warm-up, only the
+# evaluated pass starts cold: an image that cannot be warmed under the per-file
+# limit above but still (partly) fits in memory is loaded into the file cache by
+# that evaluated pass, and the verification passes that follow then read it from
+# memory. With a warm-up, every timed pass follows a full read of the same image
+# and starts from the same cache state. The warm-up is skipped only when the
+# image is larger than physical memory. Per-file warm-ups are unchanged.
+EVIDENCE_WARMUP_MAX_BYTES = _environment_integer(
+    "BLAKE3_EVIDENCE_WARMUP_MAX_BYTES",
+    _PHYSICAL_MEMORY if _PHYSICAL_MEMORY else 16 * 1024 * 1024 * 1024,
+    minimum=0)
+
+# ── Direct read of the evidence source (whole disk image) ───────────────────
+# Streamed through Autopsy, a disk image reaches the engine at the speed of
+# Content.read() over JNI plus the data stream (about 800 MiB/s on the test
+# computer), whatever the algorithm: every pass, MD5 included, then takes about
+# the same time, and multithreading only adds its overhead. For a raw
+# single-file image, whose bytes are exactly the data source's bytes, the engine
+# instead opens the image file itself and hashes it the way the standalone tool
+# hashes a large file (Table 7 buffer, memory-mapped windows or background
+# reads, all physical cores for Optimized BLAKE3). Every timed pass of the
+# evidence source (the evaluated pass and the standard BLAKE3, MD5 and SHA-256
+# verification passes) reads the same way, so the comparison stays fair. The
+# untimed warm-up is still streamed through Autopsy, and its digest must equal
+# the direct digest. E01, split, VHD/VMDK and other images are streamed as before.
+DIRECT_EVIDENCE_READ = (
+    os.environ.get("BLAKE3_DIRECT_EVIDENCE_READ", "1").strip().lower()
+    not in ("0", "false", "no", "off")
+)
+RAW_IMAGE_EXTENSIONS = (".dd", ".raw", ".img", ".bin", ".iso", ".001")
+# BLAKE3 of b"abc" (published vector); used to probe for direct file reads.
+KNOWN_ABC = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+# A direct read sends no bytes over the data stream until its result, so the
+# stall watchdog allows the request this many bytes per second of progress.
+DIRECT_READ_MIN_RATE = 25 * 1024 * 1024
 
 # ── Batch IPC tunables ───────────────────────────────────────────────────────
 # Number of small files queued per ingest thread before flushing one IPC batch.
@@ -250,6 +292,9 @@ BATCH_WINDOW = _environment_integer("BLAKE3_BATCH_WINDOW", 32)
 PENDING_CHUNK_FILES = _environment_integer("BLAKE3_PENDING_CHUNK", 2000)
 # Seconds between Ingest Inbox progress messages (0 = none).
 PROGRESS_INTERVAL_S = _environment_integer("BLAKE3_PROGRESS_INTERVAL", 300, minimum=0)
+# Seconds between live postings of hashed files to "Optimized BLAKE3" in Data
+# Artifacts while the ingest job is still running (0 = post only at the end).
+LIVE_POST_INTERVAL_S = _environment_integer("BLAKE3_LIVE_POST_INTERVAL", 5, minimum=0)
 # Files at or above this size bypass the batch queue and use the single-file
 # path so they can benefit from native tree parallelism in the sidecar.
 # Must match BLAKE3_SMALL_FILE_LIMIT set on the sidecar process.
@@ -453,8 +498,9 @@ def _is_cancelled(context):
         return False
 
 
-def _warmup_allowed(enabled, size_bytes):
-    return bool(enabled) and 0 < int(size_bytes) <= WARMUP_MAX_BYTES
+def _warmup_allowed(enabled, size_bytes, limit=None):
+    limit = WARMUP_MAX_BYTES if limit is None else limit
+    return bool(enabled) and 0 < int(size_bytes) <= limit
 
 
 def _warm_content(sidecar, content, size_bytes):
@@ -888,6 +934,118 @@ _JOBS_LOCK = threading.RLock()
 _REPORT_LISTENERS = {}
 
 
+class _EvidenceGate(object):
+    """Keeps the whole-disk passes and this job's own file hashing apart.
+
+    Autopsy runs the data source module at the same time as the file ingest
+    threads. The evaluated whole-disk pass ran first, while the file module was
+    busiest (C4 threading uses every core), and the verification passes ran
+    later, when file hashing had eased off, so the evaluated pass alone paid
+    for the contention. Now every evidence pass (warm-up, evaluated pass and
+    verification passes) runs while no file group of the job is being hashed,
+    and no file group starts while they run. File groups still run in parallel
+    with each other, so per-file hashing is unchanged.
+    """
+
+    def __init__(self):
+        self._condition = threading.Condition(threading.Lock())
+        self._groups = 0
+        self._evidence = False
+        self._evidence_waiting = 0
+
+    def begin_group(self):
+        self._condition.acquire()
+        try:
+            while self._evidence or self._evidence_waiting:
+                self._condition.wait(1.0)
+            self._groups += 1
+        finally:
+            self._condition.release()
+
+    def end_group(self):
+        self._condition.acquire()
+        try:
+            self._groups = max(0, self._groups - 1)
+            self._condition.notifyAll()
+        finally:
+            self._condition.release()
+
+    def begin_evidence(self, max_wait_s=None, cancelled=None):
+        """Wait until no file group runs (at most ``max_wait_s``); True if none did.
+
+        New file groups wait from the moment this is called, so only groups
+        already running are waited for. After ``max_wait_s`` (or when the job is
+        cancelled) the evidence passes start anyway, so a very large file inside
+        the image cannot hold them back; the result then records the overlap.
+        """
+        deadline = None if max_wait_s is None else time.time() + max_wait_s
+        self._condition.acquire()
+        try:
+            self._evidence_waiting += 1
+            try:
+                while self._evidence or self._groups:
+                    if self._groups and not self._evidence and (
+                            (deadline is not None and time.time() >= deadline)
+                            or (cancelled is not None and cancelled())):
+                        break
+                    self._condition.wait(1.0)
+                alone = not self._groups
+            finally:
+                self._evidence_waiting -= 1
+            self._evidence = True
+            return alone
+        finally:
+            self._condition.release()
+
+    def end_evidence(self):
+        self._condition.acquire()
+        try:
+            self._evidence = False
+            self._condition.notifyAll()
+        finally:
+            self._condition.release()
+
+
+# One gate per ingest job (kept out of the job stats, which are written as JSON).
+_EVIDENCE_GATES = {}
+# Longest wait, in seconds, for file groups already running before the
+# whole-disk passes start anyway (BLAKE3_EVIDENCE_GATE_WAIT).
+EVIDENCE_GATE_MAX_WAIT_S = _environment_integer("BLAKE3_EVIDENCE_GATE_WAIT", 120, minimum=0)
+_PASS_NAMES = {"baseline_blake3": "Standard BLAKE3", "md5": "MD5", "sha256": "SHA-256"}
+
+
+def _evidence_gate(job_id):
+    with _JOBS_LOCK:
+        gate = _EVIDENCE_GATES.get(job_id)
+        if gate is None:
+            gate = _EVIDENCE_GATES[job_id] = _EvidenceGate()
+        return gate
+
+
+def _direct_image_path(data_source):
+    """Path of a raw single-file image the engine can read directly, else None.
+
+    Only when the data source is one raw image file whose size equals the data
+    source size, so the file's bytes are exactly the bytes Autopsy reads.
+    """
+    if not DIRECT_EVIDENCE_READ:
+        return None
+    try:
+        paths = list(data_source.getPaths())
+        if len(paths) != 1:
+            return None
+        path = paths[0]
+        if os.path.splitext(path)[1].lower() not in RAW_IMAGE_EXTENSIONS:
+            return None
+        if not os.path.isfile(path):
+            return None
+        if int(os.path.getsize(path)) != int(data_source.getSize()):
+            return None
+        return path
+    except _CATCHABLE:
+        return None
+
+
 def _new_job(job_id):
     return {
         "job_id": job_id,
@@ -1134,6 +1292,9 @@ class _BLAKE3ReportListener(PropertyChangeListener):
 
     def _finalize(self):
         try:
+            # Let the live poster finish its current batch, so the final flush
+            # below posts only what is left and the report counts every artifact.
+            _stop_live_posting(self.job_id, self.data_source_id)
             _flush_artifacts(self.job_id, self.data_source_id)
             with _JOBS_LOCK:
                 stats = _job(self.job_id)
@@ -1270,6 +1431,14 @@ class _Sidecar(object):
         self._stalled = False
         self._closed = False
         self._last_activity = time.time()
+        # Seconds without progress before the watchdog restarts the engine
+        # (raised for a direct read, see hash_path).
+        self._stall_limit = STALL_TIMEOUT_S
+        # Ingest context watched while a direct read runs, so a cancelled job
+        # stops the engine instead of waiting for the whole image.
+        self._cancel_context = None
+        # True when the engine can read the evidence source itself (path_read_test).
+        self.direct_read = False
         self._start()
         watchdog = threading.Thread(target=self._watch, name="blake3-engine-watchdog")
         watchdog.setDaemon(True)
@@ -1293,8 +1462,13 @@ class _Sidecar(object):
         while not self._closed:
             time.sleep(2.0)
             try:
-                if self._busy and time.time() - self._last_activity > STALL_TIMEOUT_S:
+                if self._busy and time.time() - self._last_activity > self._stall_limit:
                     self._stalled = True
+                    self._kill_tree(self.process)
+                    self._touch()
+                elif (self._busy and self._cancel_context is not None
+                      and _is_cancelled(self._cancel_context)):
+                    self._cancel_context = None
                     self._kill_tree(self.process)
                     self._touch()
             except _CATCHABLE:
@@ -1715,6 +1889,82 @@ class _Sidecar(object):
                     content, size_bytes, context=context, profile=profile,
                     adaptive_transfer=adaptive_transfer))
         return results
+
+    def hash_path(self, path, size_bytes, profile="blake3_optimized", context=None,
+                  _recover=True, warm=False):
+        """Ask the engine to hash the file at ``path`` itself; returns (bytes, result, error).
+
+        The request carries no body ("size": 0), so an engine built before
+        direct reads simply hashes zero bytes and the stream stays in step.
+        """
+        size_bytes = int(size_bytes)
+        problem = self._ready(_recover)
+        if problem:
+            return 0, None, problem
+        request = {"size": 0, "profile": str(profile), "path": path,
+                   "expected_size": size_bytes}
+        if warm:
+            request["warm"] = True
+        header = JString(json.dumps(request) + "\n").getBytes("US-ASCII")
+        line = None
+        self._busy = True
+        self._stall_limit = STALL_TIMEOUT_S + int(size_bytes // DIRECT_READ_MIN_RATE)
+        self._cancel_context = context
+        self._touch()
+        try:
+            try:
+                self._write(header)
+                self._flush()
+                line = self._read_line()
+            except _PipeError as exc:
+                return self._failed_request(
+                    0, "CANCELLED" if _is_cancelled(context)
+                    else "ENGINE_STREAM_IO_ERROR: " + str(exc), _recover)
+            except _CATCHABLE as exc:
+                return self._failed_request(0, "UNEXPECTED_ERROR: " + str(exc), _recover)
+        finally:
+            self._busy = False
+            self._stall_limit = STALL_TIMEOUT_S
+            self._cancel_context = None
+        if not line:
+            return self._failed_request(
+                0, "CANCELLED" if _is_cancelled(context) else "NO_ENGINE_RESPONSE", _recover)
+        try:
+            result = json.loads(str(line))
+        except _CATCHABLE:
+            return self._failed_request(0, "INVALID_ENGINE_RESPONSE", _recover)
+        try:
+            actual = int(result.get("bytes_read", 0) or 0)
+        except _CATCHABLE:
+            actual = 0
+        return actual, result, None
+
+    def path_read_test(self):
+        """Check that the engine can hash a file by path (engines built before can't)."""
+        probe = os.path.join(_spool_directory(), "blake3_direct_read_probe_%d.bin"
+                             % int(time.time() * 1000))
+        try:
+            handle = open(probe, "wb")
+            try:
+                handle.write("abc")
+            finally:
+                handle.close()
+            count, result, error = self.hash_path(probe, 3, "blake3_optimized")
+        except _CATCHABLE as exc:
+            return False, "probe failed: " + str(exc)
+        finally:
+            try:
+                os.remove(probe)
+            except _CATCHABLE:
+                pass
+        digest = str(result.get("digest", "")).lower() if result else ""
+        if not error and result is not None and result.get("status") == "ok" and digest == KNOWN_ABC:
+            return True, "the engine reads raw disk images directly"
+        if digest == KNOWN_EMPTY:
+            return False, ("the engine was built before direct reads were added; rebuild "
+                           "optimized_blake3_hasher.exe with build_sidecar.ps1")
+        return False, "probe failed: %s" % (
+            error or (result.get("message") if result else "no result") or "unexpected digest")
 
     # ── startup probes ──────────────────────────────────────────────────────
 
@@ -2144,6 +2394,122 @@ def _flush_artifacts(job_id, data_source_id):
         ))
 
 
+# ── Live posting to "Optimized BLAKE3" during ingest ────────────────────────
+# Hashed files are shown under Data Artifacts while the job runs. Posting starts
+# when the data source ingest module begins processing: in a streaming ingest
+# that happens only after Autopsy has finished adding the data source, so the
+# write-lock deadlock of 4.22.1 during image import (see _queue_artifact) is
+# avoided. Before that, results wait in the spool as before. Every few seconds a
+# background thread takes the spooled results (and the evidence-source result
+# once it is ready) and posts them; the final flush posts whatever is left.
+_LIVE_POSTERS = {}
+
+
+def _start_live_posting(job_id, data_source_id, context):
+    if not POST_ARTIFACTS or LIVE_POST_INTERVAL_S <= 0:
+        return
+    key = (job_id, data_source_id)
+    with _JOBS_LOCK:
+        if key in _LIVE_POSTERS:
+            return
+        stop = threading.Event()
+        thread = threading.Thread(
+            target=_live_post_loop, args=(job_id, data_source_id, context, stop),
+            name="blake3-live-artifacts")
+        thread.setDaemon(True)
+        _LIVE_POSTERS[key] = {"stop": stop, "thread": thread}
+        _job(job_id)["live_artifact_posting"] = True
+    thread.start()
+
+
+def _stop_live_posting(job_id, data_source_id):
+    """Stop the live poster and wait until its current batch is posted."""
+    with _JOBS_LOCK:
+        poster = _LIVE_POSTERS.pop((job_id, data_source_id), None)
+    if poster is None:
+        return
+    poster["stop"].set()
+    try:
+        poster["thread"].join()
+    except _CATCHABLE:
+        pass
+
+
+def _live_post_loop(job_id, data_source_id, context, stop):
+    while not stop.isSet():
+        stop.wait(LIVE_POST_INTERVAL_S)
+        if stop.isSet():
+            break
+        if _is_cancelled(context):
+            # A cancelled job posts nothing more, as at the end of the job.
+            break
+        try:
+            _post_live_batch(job_id, data_source_id)
+        except _CATCHABLE as exc:
+            with _JOBS_LOCK:
+                _job(job_id).setdefault("live_post_errors", []).append(str(exc))
+
+
+def _post_live_batch(job_id, data_source_id):
+    """Post the results queued since the last batch; the spool restarts empty."""
+    sleuthkit_case = Case.getCurrentCase().getSleuthkitCase()
+    blackboard = sleuthkit_case.getBlackboard()
+    with _JOBS_LOCK:
+        stats = _job(job_id)
+        pending = [item for item in stats["pending_artifacts"] if item[0] == data_source_id]
+        stats["pending_artifacts"] = [item for item in stats["pending_artifacts"]
+                                      if item[0] != data_source_id]
+        spool = _ARTIFACT_SPOOLS.pop((job_id, data_source_id), None)
+        if spool is not None:
+            try:
+                spool["handle"].close()
+            except _CATCHABLE:
+                pass
+    if not pending and spool is None:
+        return
+
+    def post(content, values, object_id):
+        try:
+            _post_artifact(blackboard, content, values)
+            with _JOBS_LOCK:
+                stats["artifacts_posted"] += 1
+                stats["live_artifacts_posted"] = stats.get("live_artifacts_posted", 0) + 1
+        except _CATCHABLE as exc:
+            with _JOBS_LOCK:
+                stats["artifact_errors"].append({"object_id": object_id, "error": str(exc)})
+
+    for unused_source_id, content, values in pending:
+        try:
+            object_id = content.getId()
+        except _CATCHABLE:
+            object_id = None
+        post(content, values, object_id)
+    if spool is None:
+        return
+    handle = open(spool["path"], "r")
+    try:
+        for line in handle:
+            if not line.strip():
+                continue
+            object_id = None
+            try:
+                object_id, values = json.loads(line)
+                content = sleuthkit_case.getAbstractFileById(int(object_id))
+                if content is None:
+                    raise IOError("file id %s not found in the case database" % object_id)
+            except _CATCHABLE as exc:
+                with _JOBS_LOCK:
+                    stats["artifact_errors"].append({"object_id": object_id, "error": str(exc)})
+                continue
+            post(content, values, object_id)
+    finally:
+        handle.close()
+    try:
+        os.remove(spool["path"])
+    except _CATCHABLE:
+        pass
+
+
 def _safe_name(content):
     try:
         return str(content.getName())
@@ -2159,16 +2525,30 @@ def _hash_one(
         source_kind,
         progress=None,
         profile="blake3_optimized",
-        adaptive_transfer=True):
+        adaptive_transfer=True,
+        image_path=None):
+    warmed_by_engine = False
+    if image_path:
+        # Untimed: the engine reads the image into the file cache first, so every
+        # algorithm's timed pass starts with the image in memory when it fits.
+        warm_count, warm_result, warm_error = sidecar.hash_path(
+            image_path, size_bytes, profile=profile, context=context, warm=True)
+        warmed_by_engine = bool(not warm_error and warm_result
+                                and warm_result.get("status") == "ok")
     started_ns = System.nanoTime()
-    actual, result, bridge_error = sidecar.hash_content(
-        content,
-        size_bytes,
-        context=context,
-        progress=progress,
-        profile=profile,
-        adaptive_transfer=adaptive_transfer,
-    )
+    if image_path:
+        # The engine reads the raw image file itself (_direct_image_path).
+        actual, result, bridge_error = sidecar.hash_path(
+            image_path, size_bytes, profile=profile, context=context)
+    else:
+        actual, result, bridge_error = sidecar.hash_content(
+            content,
+            size_bytes,
+            context=context,
+            progress=progress,
+            profile=profile,
+            adaptive_transfer=adaptive_transfer,
+        )
     elapsed_ms = max(0.0, (System.nanoTime() - started_ns) / 1000000.0)
     name = _safe_name(content)
     base = {
@@ -2184,6 +2564,8 @@ def _hash_one(
         "transfer_buffer": _transfer_buffer(size_bytes, adaptive_transfer),
         "read_ahead": _uses_read_ahead(size_bytes, adaptive_transfer),
     }
+    if image_path:
+        base["engine_cache_warmup"] = warmed_by_engine
     try:
         base["object_id"] = int(content.getId())
     except _CATCHABLE:
@@ -2244,7 +2626,8 @@ def _engine_fields(result, profile):
     }
 
 
-def _verification_pass(sidecar, content, size_bytes, context, prefix, profile, progress=None):
+def _verification_pass(sidecar, content, size_bytes, context, prefix, profile, progress=None,
+                       image_path=None):
     """One independent verification request (fixed 1 MiB transfer, no batching)."""
     row = _hash_one(
         sidecar,
@@ -2255,6 +2638,7 @@ def _verification_pass(sidecar, content, size_bytes, context, prefix, profile, p
         progress=progress,
         profile=profile,
         adaptive_transfer=False,
+        image_path=image_path,
     )
     return {
         prefix + "_status": row.get("status", "error"),
@@ -2276,14 +2660,16 @@ def _comparison_hashes(
         content,
         size_bytes,
         context,
-        progress_factory=None):
+        progress_factory=None,
+        image_path=None):
     """Baseline BLAKE3, MD5 and SHA-256 verification passes for one object."""
     comparisons = {}
     for index, (prefix, profile) in enumerate(VERIFICATION_PROFILES):
         progress = (progress_factory(index, len(VERIFICATION_PROFILES))
                     if progress_factory else None)
         comparisons.update(_verification_pass(
-            sidecar, content, size_bytes, context, prefix, profile, progress))
+            sidecar, content, size_bytes, context, prefix, profile, progress,
+            image_path=image_path))
         if comparisons.get(prefix + "_error") == "CANCELLED":
             break
     return comparisons
@@ -2500,6 +2886,7 @@ def _startup_module(module, context):
         stats["stream_buffer_cap"] = STREAM_BUFFER_CAP
         stats["stall_timeout_s"] = STALL_TIMEOUT_S
         stats["warmup_max_bytes"] = WARMUP_MAX_BYTES
+        stats["evidence_warmup_max_bytes"] = EVIDENCE_WARMUP_MAX_BYTES
         stats["post_artifacts"] = bool(POST_ARTIFACTS)
         stats["report_sample_rows"] = REPORT_SAMPLE_ROWS
         stats["report_problem_rows"] = REPORT_PROBLEM_ROWS
@@ -2590,6 +2977,13 @@ class BLAKE3FileIngestModule(FileIngestModule):
             # passes, so the passes stay comparable while memory stays bounded.
             self._pending_files.append(file_obj)
             if len(self._pending_files) >= PENDING_CHUNK_FILES:
+                self._process_group(final=False)
+            elif POST_ARTIFACTS and LIVE_POST_INTERVAL_S > 0:
+                # Live display: hash (and verify) files as they arrive instead of
+                # holding up to PENDING_CHUNK_FILES, so they appear under
+                # "Optimized BLAKE3" during the job. Small files still go to the
+                # engine BATCH_WINDOW per request; a partly filled batch carries
+                # over to the next file, as in Table 8.
                 self._process_group(final=False)
 
         except _CATCHABLE as exc:
@@ -2788,10 +3182,17 @@ class BLAKE3FileIngestModule(FileIngestModule):
         shutDown() (final=True). Afterwards the group's file objects and result
         rows are released (rows stay only in the report list, which is capped at
         MAX_REPORT_ROWS).
+
+        The group never overlaps a whole-disk pass of the same job (_EvidenceGate).
         """
-        self._hash_pending_files(final)
-        if self._deferred:
-            self._run_verification_passes()
+        gate = _evidence_gate(self.job_id)
+        gate.begin_group()
+        try:
+            self._hash_pending_files(final)
+            if self._deferred:
+                self._run_verification_passes()
+        finally:
+            gate.end_group()
         self._groups_done += 1
 
     def _hash_pending_files(self, final=True):
@@ -2869,6 +3270,19 @@ class BLAKE3DataSourceIngestModule(DataSourceIngestModule):
 
     def startUp(self, context):
         _startup_module(self, context)
+        if DIRECT_EVIDENCE_READ:
+            passed, message = self.sidecar.path_read_test()
+        else:
+            passed, message = False, "turned off (BLAKE3_DIRECT_EVIDENCE_READ=0)"
+        self.sidecar.direct_read = bool(passed)
+        # A failed probe may restart the engine; that is not a run restart.
+        self.sidecar.restart_count = 0
+        with _JOBS_LOCK:
+            _job(self.job_id)["direct_evidence_read"] = message
+        if not passed and DIRECT_EVIDENCE_READ:
+            self.services.postMessage(IngestMessage.createMessage(
+                IngestMessage.MessageType.WARNING, MODULE_NAME,
+                "The evidence source will be streamed through Autopsy: " + message))
 
     def process(self, data_source, progress_bar):
         try:
@@ -2880,13 +3294,28 @@ class BLAKE3DataSourceIngestModule(DataSourceIngestModule):
                     MODULE_NAME,
                     "Could not register automatic report completion listener: " + str(exc),
                 ))
+            # The data source is now fully added: show hashed files under
+            # "Optimized BLAKE3" while the job runs.
+            try:
+                _start_live_posting(self.job_id, self.data_source_id, self.context)
+            except _CATCHABLE as exc:
+                self.services.postMessage(IngestMessage.createMessage(
+                    IngestMessage.MessageType.WARNING,
+                    MODULE_NAME,
+                    "Could not start live posting of BLAKE3 results: " + str(exc),
+                ))
             try:
                 progress_bar.switchToDeterminate(100)
             except _CATCHABLE:
                 pass
 
             evidence_size = int(data_source.getSize())
-            evidence_warmup = _warmup_allowed(EVIDENCE_CACHE_WARMUP, evidence_size)
+            evidence_warmup = _warmup_allowed(
+                EVIDENCE_CACHE_WARMUP, evidence_size, EVIDENCE_WARMUP_MAX_BYTES)
+            # Raw single-file image: the engine reads the image file itself for
+            # every timed pass (_direct_image_path); otherwise it is streamed.
+            image_path = (_direct_image_path(data_source)
+                          if getattr(self.sidecar, "direct_read", False) else None)
             verification_count = len(VERIFICATION_PROFILES) if self.verification else 0
             phase_count = (2 if evidence_warmup else 1) + verification_count
 
@@ -2914,67 +3343,115 @@ class BLAKE3DataSourceIngestModule(DataSourceIngestModule):
             adaptive = self.config["adaptive_buffer"]
             measured_phase = 0
             warmup = None
-            if evidence_warmup:
-                # Untimed pass that loads the image into the file cache.
-                warmup = _hash_one(
-                    self.sidecar,
-                    data_source,
-                    int(data_source.getSize()),
-                    self.context,
-                    "Evidence source warm-up",
-                    phase_progress(0),
-                    profile=profile,
-                    adaptive_transfer=adaptive,
-                )
-                measured_phase = 1
-            if warmup is not None and warmup.get("status") != "ok":
-                row = warmup
-                row["source_kind"] = "Evidence source"
-                row["error"] = "CACHE_WARMUP_FAILED: " + str(
-                    warmup.get("error", "unknown error")
-                )
-            else:
-                row = _hash_one(
-                    self.sidecar,
-                    data_source,
-                    int(data_source.getSize()),
-                    self.context,
-                    "Evidence source",
-                    phase_progress(measured_phase),
-                    profile=profile,
-                    adaptive_transfer=adaptive,
-                )
-                if warmup is not None:
-                    row["cache_control"] = "one complete unmeasured warm-up pass"
-                    row["warmup_elapsed_ms"] = warmup.get("end_to_end_elapsed_ms", "")
-                    row["warmup_digest_matches"] = bool(
-                        row.get("digest")
-                        and warmup.get("digest")
-                        and str(row.get("digest")).lower()
-                        == str(warmup.get("digest")).lower()
+            # Every whole-disk pass runs while none of this job's file groups is
+            # being hashed, so the evaluated pass and the verification passes
+            # share the computer under the same conditions (_EvidenceGate).
+            def say(text, percent=None):
+                # The Autopsy progress line; direct passes send no progress of
+                # their own, so each pass names itself when it starts.
+                try:
+                    if percent is None:
+                        progress_bar.progress(text)
+                    else:
+                        progress_bar.progress(text, int(percent))
+                except _CATCHABLE:
+                    pass
+
+            direct_note = (" (read directly by the engine; this line updates when the pass ends)"
+                           if image_path else "")
+            say("Waiting for files being hashed to finish (up to %d s)" % EVIDENCE_GATE_MAX_WAIT_S)
+            gate = _evidence_gate(self.job_id)
+            alone = gate.begin_evidence(EVIDENCE_GATE_MAX_WAIT_S, lambda: _is_cancelled(self.context))
+            try:
+                if evidence_warmup:
+                    say("Disk image: untimed warm-up read through Autopsy", 0)
+                    # Untimed pass that loads the image into the file cache. It is
+                    # always streamed through Autopsy, so with a direct read its
+                    # digest also confirms that the image file holds exactly the
+                    # bytes Autopsy reads for this data source.
+                    warmup = _hash_one(
+                        self.sidecar,
+                        data_source,
+                        int(data_source.getSize()),
+                        self.context,
+                        "Evidence source warm-up",
+                        phase_progress(0),
+                        profile=profile,
+                        adaptive_transfer=adaptive,
                     )
-                    if row.get("status") == "ok" and not row["warmup_digest_matches"]:
-                        row["status"] = "error"
-                        row["error"] = "WARMUP_DIGEST_MISMATCH"
-            if EVIDENCE_CACHE_WARMUP and not evidence_warmup:
-                row["warmup_skipped"] = True
-                row["cache_control"] = (
-                    "warm-up skipped: %s is larger than the %s warm-up limit, so it "
-                    "cannot stay cached; every pass reads from disk"
-                    % (_format_bytes(evidence_size), _format_bytes(WARMUP_MAX_BYTES)))
-            row["configuration"] = self.code
-            if row["status"] == "ok" and self.verification:
-                comparison = _comparison_hashes(
-                    self.sidecar,
-                    data_source,
-                    int(data_source.getSize()),
-                    self.context,
-                    progress_factory=lambda index, total: phase_progress(
-                        index + measured_phase + 1
-                    ),
-                )
-                row.update(comparison)
-                _apply_verification(row, self.code)
+                    measured_phase = 1
+                if warmup is not None and warmup.get("status") != "ok":
+                    row = warmup
+                    row["source_kind"] = "Evidence source"
+                    row["error"] = "CACHE_WARMUP_FAILED: " + str(
+                        warmup.get("error", "unknown error")
+                    )
+                else:
+                    say("Disk image: %s pass, 1 of %d%s" % (
+                        _configuration_short_name(self.code), 1 + verification_count, direct_note),
+                        100.0 * measured_phase / phase_count)
+                    row = _hash_one(
+                        self.sidecar,
+                        data_source,
+                        int(data_source.getSize()),
+                        self.context,
+                        "Evidence source",
+                        phase_progress(measured_phase),
+                        profile=profile,
+                        adaptive_transfer=adaptive,
+                        image_path=image_path,
+                    )
+                    if warmup is not None:
+                        row["cache_control"] = "one complete unmeasured warm-up pass"
+                        row["warmup_elapsed_ms"] = warmup.get("end_to_end_elapsed_ms", "")
+                        row["warmup_digest_matches"] = bool(
+                            row.get("digest")
+                            and warmup.get("digest")
+                            and str(row.get("digest")).lower()
+                            == str(warmup.get("digest")).lower()
+                        )
+                        if row.get("status") == "ok" and not row["warmup_digest_matches"]:
+                            row["status"] = "error"
+                            row["error"] = "WARMUP_DIGEST_MISMATCH"
+                if EVIDENCE_CACHE_WARMUP and not evidence_warmup:
+                    row["warmup_skipped"] = True
+                    row["cache_control"] = (
+                        "warm-up skipped: %s is larger than the %s warm-up limit, so it "
+                        "cannot stay cached; every pass reads from disk"
+                        % (_format_bytes(evidence_size), _format_bytes(EVIDENCE_WARMUP_MAX_BYTES)))
+                if image_path:
+                    row["evidence_read"] = "read directly from %s by the engine" % image_path
+                elif not getattr(self.sidecar, "direct_read", False):
+                    with _JOBS_LOCK:
+                        reason = _job(self.job_id).get("direct_evidence_read", "")
+                    row["evidence_read"] = "streamed through Autopsy (%s)" % (
+                        reason or "the engine's direct-read check did not run")
+                else:
+                    row["evidence_read"] = (
+                        "streamed through Autopsy (the data source is not one raw image "
+                        "file (.dd, .raw, .img, .bin, .iso, .001) of exactly %s bytes)"
+                        % _format_count(evidence_size))
+                row["configuration"] = self.code
+                row["evidence_ran_alone"] = bool(alone)
+                if row["status"] == "ok" and self.verification:
+                    def verification_progress(index, total):
+                        name = _PASS_NAMES.get(VERIFICATION_PROFILES[index][0], "verification")
+                        say("Disk image: %s pass, %d of %d%s" % (name, index + 2, total + 1, direct_note),
+                            100.0 * (index + measured_phase + 1) / phase_count)
+                        return phase_progress(index + measured_phase + 1)
+
+                    comparison = _comparison_hashes(
+                        self.sidecar,
+                        data_source,
+                        int(data_source.getSize()),
+                        self.context,
+                        progress_factory=verification_progress,
+                        image_path=image_path,
+                    )
+                    row.update(comparison)
+                    _apply_verification(row, self.code)
+            finally:
+                gate.end_evidence()
             _record_for(self, row)
             if row["status"] == "ok" and self.config["algorithm"] == "BLAKE3":
                 row["configuration_label"] = self.config["label"]
@@ -3412,10 +3889,42 @@ def _algorithm_job_totals(file_rows, evidence, prefix):
 
 
 def _files_included_label(totals):
-    label = _format_count(totals["file_count"])
-    if totals["includes_evidence"]:
-        label += " + evidence source"
-    return label
+    """Items in a Speed Comparison total: the files plus the evidence source."""
+    return _format_count(totals["file_count"] + (1 if totals["includes_evidence"] else 0))
+
+
+def _with_evidence(view, evidence, prefix):
+    """A pass's file totals plus its evidence-source (whole-disk) pass, when that ran.
+
+    Used by the Speed Comparison table, so every algorithm's time, throughput,
+    CPU and peak memory cover the same items: the files and the evidence source.
+    """
+    combined = dict(view)
+    keys = [k for k in _ALGORITHM_KEYS if k[0] == prefix][0]
+    _prefix, elapsed_key, cpu_key, samples_key, rss_key = keys
+    status_key = "status" if prefix == "optimized" else prefix + "_status"
+    if not evidence or evidence.get(status_key) != "ok":
+        return combined
+    elapsed = _number(evidence.get(elapsed_key))
+    if elapsed is None:
+        return combined
+    combined["includes_evidence"] = True
+    combined["bytes"] = int(view["bytes"]) + int(evidence.get("size_bytes", 0) or 0)
+    combined["elapsed_ms"] = float(view["elapsed_ms"]) + elapsed
+    combined["throughput_mb_s"] = (
+        (combined["bytes"] / 1048576.0) / (combined["elapsed_ms"] / 1000.0)
+        if combined["elapsed_ms"] > 0 else 0.0)
+    cpu = _number(evidence.get(cpu_key))
+    if cpu is not None:
+        samples = _number(evidence.get(samples_key))
+        samples = int(samples) if samples and samples > 0 else 1
+        weighted = (view["average_cpu"] or 0.0) * view["cpu_samples"] + cpu * samples
+        combined["cpu_samples"] = view["cpu_samples"] + samples
+        combined["average_cpu"] = weighted / combined["cpu_samples"]
+    rss = _number(evidence.get(rss_key))
+    if rss is not None and (view["peak_rss"] is None or rss > view["peak_rss"]):
+        combined["peak_rss"] = rss
+    return combined
 
 
 def _local_timestamp():
@@ -3735,6 +4244,24 @@ def _generate_report(job_id):
             hashing_speed_main = "N/A"
             hashing_speed_detail = "no files were hashed"
 
+        # Items hashed by Optimized BLAKE3: the readable files plus the evidence
+        # source (disk image), the same items listed under "Optimized BLAKE3" in
+        # Data Artifacts.
+        evidence_hashed = len([r for r in evidence_rows if r.get("status") == "ok"])
+        hashed_items = success_count + evidence_hashed
+        hashed_items_detail = "%s errors &middot; %s skipped" % (
+            _format_count(error_count), _format_count(skipped_count))
+        # Size of the disk image (the evidence source) for the summary.
+        image_size_bytes = evidence.get("size_bytes")
+        if image_size_bytes in (None, ""):
+            image_size_bytes = run.get("data_source_size_bytes")
+        if _number(image_size_bytes) is not None:
+            image_size_main = _format_bytes(image_size_bytes)
+            image_size_detail = "%s bytes &middot; %s" % (
+                _format_count(image_size_bytes), _escape(evidence_name))
+        else:
+            image_size_main = "N/A"
+            image_size_detail = "size of the disk image was not recorded"
         primary_name = _configuration_short_name(code)
         primary_algorithm = configuration["algorithm"]
 
@@ -3745,15 +4272,21 @@ def _generate_report(job_id):
         def _rss_text(value):
             return _format_mib(value) if value is not None else "N/A"
 
+        # Speed Comparison totals: the files plus the evidence source (whole disk).
+        optimized_speed = _with_evidence(optimized_totals, evidence, "optimized")
+        baseline_speed = _with_evidence(baseline_totals, evidence, "baseline_blake3")
+        sha256_speed = _with_evidence(sha256_totals, evidence, "sha256")
+        md5_speed = _with_evidence(md5_totals, evidence, "md5")
+
         def _comparison_row(label, summary, algorithm_totals):
             if algorithm_totals["file_count"] == 0 and not algorithm_totals["includes_evidence"]:
                 return ""
             speedup_text = _format_speedup(
-                algorithm_totals["elapsed_ms"], optimized_totals["elapsed_ms"],
+                algorithm_totals["elapsed_ms"], optimized_speed["elapsed_ms"],
                 label, primary_name)
             if speedup_text == "N/A" or speedup_text.startswith("Equivalent"):
                 speedup_class = "speedup-equal"
-            elif algorithm_totals["elapsed_ms"] > optimized_totals["elapsed_ms"]:
+            elif algorithm_totals["elapsed_ms"] > optimized_speed["elapsed_ms"]:
                 speedup_class = "speedup-win"
             else:
                 speedup_class = "speedup-loss"
@@ -3780,19 +4313,19 @@ def _generate_report(job_id):
             "<td class=\"num\">%s</td>"
             "<td><span class=\"badge badge-blue\">Reference</span></td></tr>" % (
                 _escape(primary_name), _configuration_summary(code),
-                _files_included_label(optimized_totals),
-                _escape(_format_duration(optimized_totals["elapsed_ms"])),
-                _escape(_format_rate(optimized_totals["throughput_mb_s"])),
-                _escape(_cpu_text(optimized_totals["average_cpu"])),
-                _escape(_rss_text(optimized_totals["peak_rss"])),
+                _files_included_label(optimized_speed),
+                _escape(_format_duration(optimized_speed["elapsed_ms"])),
+                _escape(_format_rate(optimized_speed["throughput_mb_s"])),
+                _escape(_cpu_text(optimized_speed["average_cpu"])),
+                _escape(_rss_text(optimized_speed["peak_rss"])),
             )
         ]
         other_rows = (
             _comparison_row("Standard BLAKE3",
                             "Standard implementation &middot; 1 MiB buffer &middot; single thread",
-                            baseline_totals)
-            + _comparison_row("SHA-256", "1 MiB buffer", sha256_totals)
-            + _comparison_row("MD5", "1 MiB buffer", md5_totals)
+                            baseline_speed)
+            + _comparison_row("SHA-256", "1 MiB buffer", sha256_speed)
+            + _comparison_row("MD5", "1 MiB buffer", md5_speed)
         )
         if other_rows:
             comparison_rows.append(other_rows)
@@ -3804,12 +4337,15 @@ def _generate_report(job_id):
         if not stats.get("verification_passes"):
             speed_comparison_note = (
                 "Verification passes were turned off for this run, so only the "
-                "performance of %s over the readable files is shown." % _escape(primary_name))
+                "performance of %s over the readable files and the evidence source is "
+                "shown." % _escape(primary_name))
             verification_text = "Turned off"
         elif COMPARE_EVERY_FILE:
             speed_comparison_note = (
                 "Performance of %s against standard BLAKE3, SHA-256 and MD5 over the "
-                "same set of readable files. %s Figures reflect this single ingest run." % (
+                "same readable files plus the evidence source (the whole disk image), "
+                "which the Files column counts as one item. %s Figures reflect this "
+                "single ingest run." % (
                     _escape(primary_name),
                     "All passes were run under the same conditions with a warm file cache."
                     if FILE_CACHE_WARMUP else
@@ -4179,7 +4715,8 @@ th{position:static}
 <section id="summary"><h2>Summary</h2>
 <div class="stat-strip">
 <div class="stat"><div class="stat-label">Evidence Status</div><div class="status-line"><span class="status-main %(evidence_status_class)s">%(evidence_status)s</span><span class="status-detail">%(evidence_status_detail)s</span></div></div>
-<div class="stat"><div class="stat-label">Files Hashed</div><div class="status-line"><span class="status-main">%(success_count)s</span><span class="status-detail">%(error_count)s errors &middot; %(skipped_count)s skipped</span></div></div>
+<div class="stat"><div class="stat-label">Disk Image Size</div><div class="status-line"><span class="status-main">%(image_size_main)s</span><span class="status-detail">%(image_size_detail)s</span></div></div>
+<div class="stat"><div class="stat-label">Files Hashed</div><div class="status-line"><span class="status-main">%(hashed_items)s</span><span class="status-detail">%(hashed_items_detail)s</span></div></div>
 <div class="stat"><div class="stat-label">Hashing Speed</div><div class="status-line"><span class="status-main">%(hashing_speed_main)s</span><span class="status-detail">%(hashing_speed_detail)s</span></div></div>
 </div>
 </section>
@@ -4188,7 +4725,6 @@ th{position:static}
 <div class="panel"><table><thead><tr><th style="width:26%%">Check</th><th style="width:16%%">Result</th><th>What it confirms</th></tr></thead><tbody>
 <tr><td><strong>Engine self-test</strong></td><td><span class="badge %(self_test_badge)s">%(self_test_main)s</span><span class="role">%(self_test_detail)s</span></td><td>The hashing engine reproduced the official BLAKE3 test vectors before any evidence was processed, confirming a correct implementation.</td></tr>
 <tr><td><strong>Standard BLAKE3 cross-check</strong></td><td><span class="badge %(baseline_badge)s">%(baseline_main)s</span><span class="role">%(baseline_detail)s</span></td><td>Each file was independently re-hashed with a standard single-threaded BLAKE3 implementation. The optimized and standard digests must be identical; any difference is recorded as an error.</td></tr>
-<tr><td><strong>Evidence warm-up consistency</strong></td><td><span class="badge %(warmup_badge)s">%(warmup_main)s</span><span class="role">%(warmup_detail)s</span></td><td>The evidence source was read once before the timed pass so that disk caching does not distort timing. The digests from both reads must match.</td></tr>
 </tbody></table></div>
 </section>
 
@@ -4224,6 +4760,7 @@ th{position:static}
 <tr><th>CPU instruction set / hashing threads</th><td>%(engine_text)s</td></tr>
 <tr><th>Autopsy ingest threads</th><td>%(ingest_threads)s</td></tr>
 <tr><th>Verification passes</th><td>%(verification_text)s</td></tr>
+<tr><th>Evidence source read</th><td>%(evidence_read_text)s</td></tr>
 <tr class="kv-group"><th colspan="2">Run Quality</th></tr>
 <tr><th>Readable files in the data source</th><td>%(readable_files)s</td></tr>
 <tr><th>Report completeness</th><td>%(completeness)s</td></tr>
@@ -4272,6 +4809,10 @@ th{position:static}
             "evidence_status": _escape(evidence_status),
             "evidence_status_class": evidence_status_class,
             "evidence_status_detail": _escape(evidence_status_detail),
+            "hashed_items": _format_count(hashed_items),
+            "hashed_items_detail": hashed_items_detail,
+            "image_size_main": _escape(image_size_main),
+            "image_size_detail": image_size_detail,
             "result_main": result_main,
             "result_class": result_class,
             "result_detail": _escape(result_detail),
@@ -4303,6 +4844,9 @@ th{position:static}
             "engine_text": engine_text,
             "ingest_threads": _escape(stats.get("ingest_threads", "") or "Unknown"),
             "verification_text": _escape(verification_text),
+            "evidence_read_text": _escape(
+                evidence.get("evidence_read")
+                or "Not recorded (%s)" % stats.get("direct_evidence_read", "no evidence pass")),
             "readable_files": readable_text,
             "completeness": _escape(completeness_text),
             "agreement": _escape(agreement_text),
